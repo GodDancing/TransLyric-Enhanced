@@ -61,6 +61,8 @@ Tcrrry-Lyrics-Plugin、Desktop Lyrics 上游链。歌曲匹配评分的基础公
 - `Preferences.framework` 链接桩
 - `ldid` 与 `dpkg`
 
+可先运行 `./setup.sh` 检查当前环境；脚本只报告缺失项，不下载或安装依赖。
+
 通过 `THEOS` 指定 Theos 目录，通过 `PREFERENCES_FRAMEWORK_DIR` 指定包含
 `Preferences.framework/Preferences.tbd` 的目录：
 
@@ -105,6 +107,9 @@ make \
 
 ## 文档
 
+- [开发环境检查](setup.sh)
+- [贡献指南](CONTRIBUTING.md)
+- [维护者技术指南](CLAUDE.md)
 - [上游关系与来源边界](docs/UPSTREAM_LINEAGE.md)
 - [架构与歌词处理链路](docs/ARCHITECTURE.md)
 - [模块说明](docs/MODULES.md)
