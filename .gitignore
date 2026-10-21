@@ -1,0 +1,31 @@
+# Private development notes and archived test material
+HANDOFF.md
+archive/
+docs/OLD_VERSION_CLEANUP.md
+README-DEBUG.md
+TransLyric 使用教程.md
+调试换行/
+调试翻译链路/
+问题歌曲修复特制/
+*.log
+*.ips
+*.crash
+
+# Local toolchains, build products, and package artifacts
+.theos/
+tools/
+packages/
+build/
+obj/
+*.deb
+*.dylib
+*.bundle/
+
+# Local editor and signing material
+.DS_Store
+.env
+*.p12
+*.cer
+*.key
+*.mobileprovision
+*.pem

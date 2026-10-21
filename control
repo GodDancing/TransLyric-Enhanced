@@ -1,0 +1,11 @@
+Package: com.goddancing.translyric
+Name: TransLyric Enhanced
+Version: 0.9.2-diag33-98
+Architecture: iphoneos-arm64e
+Description: Apple Music lyrics translation and timed-lyrics enhancement for roothide jailbreaks.
+Maintainer: GodDancing
+Author: GodDancing
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), preferenceloader
+Conflicts: com.akeboshi.translyrics
+Icon: icon.png

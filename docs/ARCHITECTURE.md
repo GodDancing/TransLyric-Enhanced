@@ -1,0 +1,95 @@
+# 架构说明
+
+## 总览
+
+TransLyric Enhanced 运行在 Apple Music 进程内，主要流程如下：
+
+1. 从 `MPModelSong`、`MPNowPlayingInfoCenter` 和 MediaRemote 收集标题、歌手、时长等元数据。
+2. 通过 iTunes 区域目录和本地化标题候选解析歌曲身份。
+3. 在网易云音乐与 QQ 音乐中搜索歌曲，获取 LRC、YRC、QRC 和译文。
+4. 将 provider 时间轴与 Apple Music 歌词行对齐。
+5. 对 TTML 路径直接改写并注入译文；对非流式歌词在文本测量和渲染入口追加译文。
+6. 将可复用的歌词、译文和重建 TTML 写入本地缓存。
+
+所有网络请求都在后台队列执行。主线程只负责读取已经可用的结果，避免首次播放时阻塞 Music。
+
+## 上游边界
+
+本项目的 iOS 项目基础来自 `j1ans/TransLyric`。歌词匹配评分和低质量歌词重建参考
+`tcrrry/AMPP-Lyrics`，而 AMPP 的歌词能力又来自 `Tcrrry-Lyrics-Plugin` 和 Desktop Lyrics 上游链。
+这些 Android 项目没有被链接或加载，本项目也不属于它们的代码 fork。
+
+本地只使用 Apple 原生 TTML、网易云 LRC/YRC 和 QQ LRC/QRC。AMPP 支持的 LRCLIB、AMLL、
+Lunabeat、AM-Lyrics 等来源不在当前范围内。来源标签、模块矩阵和许可证边界见
+[上游关系与来源边界](UPSTREAM_LINEAGE.md)。
+
+## 歌词匹配链路
+
+```text
+Apple Music 元数据
+  → TLTrackIdentityResolver / TLAlbumResolver
+  → TLTranslator 生成搜索计划
+  → 网易云或 QQ 搜索
+  → 标题、歌手、时长、版本标签评分
+  → 候选排序与受限制的排名回退
+  → 请求歌词和官方译文
+  → 可用性与覆盖率判断
+  → 与 Apple Music 行时间对齐
+```
+
+身份解析优先使用 Apple Music ID 和 iTunes 目录。没有直接 ID 时，标题、歌手、专辑和时长共同
+参与身份搜索。常规 provider 搜索失败后，本地化目录标题可以触发一次身份桥接重试。
+
+翻译请求的 `auto` 策略先网易云、后 QQ，因为该路径要求候选同时具有可用歌词和官方译文。
+TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple 已有行级时间时优先 QQ QRC
+以补足词级时间；Apple 完全没有时间轴时优先网易云，因为行级 YRC/LRC 也可能满足重建需求。
+
+## 两条歌词路径
+
+### 流式 TTML
+
+入口是 `MPModelLyrics -setTTML:`，实际顺序如下：
+
+1. `TLTTMLBuilder` 判断 TTML 是否缺少词级时间或完整时间轴。
+2. 低质量且功能开启时，通过身份解析和 provider 匹配获取 YRC/QRC。
+3. QQ QRC 由 `TLQRC` 解密和解压，随后转换为本地逐行、逐词结构。
+4. 只有 provider 覆盖率、首尾时间和重建输出通过校验时才替换原 TTML。
+5. `TLTTML` 读取最终 TTML 的行时间和语言，注入普通译文或 `x-bg` 和声。
+6. 任一步失败时调用原始 `setTTML:`，保留 Apple 原歌词。
+
+### 非流式歌词
+
+部分歌曲使用 `MusicCoreUI.Lyrics` 和 `MusicTextContentView`，没有可直接改写的 TTML。插件在文本测量与渲染阶段按行查找译文，并处理 Apple Music 将多句歌词合并成一个 label 的情况。
+
+## 布局状态机
+
+歌词页涉及三类预留：
+
+- 前奏后的第一句和声行高度。
+- 间奏后的目标歌词行高度。
+- seek、回拖重播和点击跳转后的状态重建。
+
+间奏路径优先请求 Music 自己重新测量和排版，避免直接写 `frame`、`contentSize` 或 `contentOffset`。当原生动画状态因残留 inactive animator 而无法结束时，只在严格条件下清理已确认无活动动画的数组，并恢复 `isAnimating`。这条逻辑用于修复 seek 到间奏前一句后的冻结，不能无条件结束正在运行的动画。
+
+## 缓存与诊断
+
+- 缓存根目录：roothide `jbroot()` 下的 `/var/mobile/Library/Caches/com.goddancing.translyric/`。
+- 译文缓存：`translations/<sha1>.json`。
+- 重建 TTML：`translations/ttml/<sha1>.ttml`。
+- 预加载日志：缓存根目录下的 `preload.log`，上限 1 MB，超出后保留最后 512 KB。
+- 内存日志通过 Darwin 通知桥接到设置面板，也会镜像到 Music 的偏好快照。
+
+缓存内容都可以重新生成，清除缓存不会影响插件设置。
+
+## 线程模型
+
+- 主线程：Music hook、视图状态、布局交接。
+- 翻译队列：搜索、网络请求、解析、对齐和缓存读写。
+- 专辑解析队列：iTunes 区域目录查询。
+- 日志队列：串行写入 `preload.log`。
+
+## 兼容约束
+
+- 当前只支持 roothide 路径解析。
+- 依赖私有 Apple Music 类和 Swift 运行时布局；系统升级后需要重新验证。
+- 不保证 rootless 或 rootful 越狱可直接使用。

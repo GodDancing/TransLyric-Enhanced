@@ -1,0 +1,342 @@
+#import "TLTrackIdentityResolver.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+
+#include <math.h>
+#include <stdlib.h>
+
+static NSLock *TLIdentityLock;
+static NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *TLIdentityCache;
+
+static NSString *TLIdentityNormalize(NSString *value) {
+    NSString *normalized = [[value precomposedStringWithCompatibilityMapping] lowercaseString];
+    NSMutableString *result = [NSMutableString stringWithCapacity:normalized.length];
+    [normalized enumerateSubstringsInRange:NSMakeRange(0, normalized.length)
+                                   options:NSStringEnumerationByComposedCharacterSequences
+                                usingBlock:^(NSString *substring, NSRange substringRange,
+                                             NSRange enclosingRange, BOOL *stop) {
+        if ([substring rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet].location
+            != NSNotFound) {
+            [result appendString:substring];
+        }
+    }];
+    return result;
+}
+
+static NSString *TLIdentityLatin(NSString *value) {
+    NSMutableString *latin = [value mutableCopy] ?: [NSMutableString string];
+    CFStringTransform((__bridge CFMutableStringRef)latin, NULL,
+                      kCFStringTransformToLatin, false);
+    CFStringTransform((__bridge CFMutableStringRef)latin, NULL,
+                      kCFStringTransformStripDiacritics, false);
+    return TLIdentityNormalize(latin);
+}
+
+static double TLIdentitySimilarity(NSString *left, NSString *right) {
+    NSString *a = TLIdentityNormalize(left);
+    NSString *b = TLIdentityNormalize(right);
+    if (a.length == 0 || b.length == 0) return 0.0;
+    if ([a isEqualToString:b]) return 1.0;
+    if ([a containsString:b] || [b containsString:a]) {
+        return (double)MIN(a.length, b.length) / (double)MAX(a.length, b.length);
+    }
+    NSString *latinA = TLIdentityLatin(left);
+    NSString *latinB = TLIdentityLatin(right);
+    NSUInteger n = latinA.length;
+    NSUInteger m = latinB.length;
+    if (n == 0 || m == 0) return 0.0;
+    unichar *ac = malloc(sizeof(unichar) * n);
+    unichar *bc = malloc(sizeof(unichar) * m);
+    NSUInteger *previous = malloc(sizeof(NSUInteger) * (m + 1));
+    NSUInteger *current = malloc(sizeof(NSUInteger) * (m + 1));
+    if (!ac || !bc || !previous || !current) {
+        free(ac); free(bc); free(previous); free(current);
+        return 0.0;
+    }
+    [latinA getCharacters:ac range:NSMakeRange(0, n)];
+    [latinB getCharacters:bc range:NSMakeRange(0, m)];
+    for (NSUInteger j = 0; j <= m; j++) previous[j] = j;
+    for (NSUInteger i = 0; i < n; i++) {
+        current[0] = i + 1;
+        for (NSUInteger j = 0; j < m; j++) {
+            NSUInteger substitution = previous[j] + (ac[i] == bc[j] ? 0 : 1);
+            current[j + 1] = MIN(current[j] + 1,
+                                 MIN(previous[j + 1] + 1, substitution));
+        }
+        NSUInteger *swap = previous; previous = current; current = swap;
+    }
+    NSUInteger distance = previous[m];
+    free(ac); free(bc); free(previous); free(current);
+    return 1.0 - (double)distance / (double)MAX(n, m);
+}
+
+static NSSet<NSString *> *TLIdentityVersionTags(NSString *title) {
+    NSString *value = [[title precomposedStringWithCompatibilityMapping] lowercaseString];
+    NSMutableSet<NSString *> *tags = [NSMutableSet set];
+    NSArray<NSArray<NSString *> *> *patterns = @[
+        @[@"live", @"\\blive\\b|现场|ライヴ|ライブ"],
+        @[@"instrumental", @"instrumental|伴奏|纯音乐|純音楽|off\\s*vocal"],
+        @[@"remix", @"remix|リミックス"],
+        @[@"acoustic", @"acoustic|アコースティック"],
+        @[@"karaoke", @"karaoke|カラオケ"],
+    ];
+    for (NSArray<NSString *> *entry in patterns) {
+        NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:entry[1]
+                                                                                options:NSRegularExpressionCaseInsensitive
+                                                                                  error:NULL];
+        if ([regex firstMatchInString:value options:0 range:NSMakeRange(0, value.length)]) {
+            [tags addObject:entry[0]];
+        }
+    }
+    return tags;
+}
+
+static NSString *TLIdentityCacheKey(NSString *artist, NSString *title,
+                                    NSString *album, double duration) {
+    long long bucket = duration > 0 ? (long long)floor(duration / 2.0) : 0;
+    return [NSString stringWithFormat:@"%@|%@|%@|%lld",
+            TLIdentityNormalize(artist), TLIdentityNormalize(title),
+            TLIdentityNormalize(album), bucket];
+}
+
+static NSDictionary *TLIdentitySearch(NSString *artist, NSString *title,
+                                      NSString *album, double duration,
+                                      NSTimeInterval timeout) {
+    if (NSThread.isMainThread || artist.length == 0 || title.length == 0 || duration <= 0 ||
+        timeout <= 0) return nil;
+
+    static NSCharacterSet *queryAllowed;
+    static dispatch_once_t queryOnce;
+    dispatch_once(&queryOnce, ^{
+        queryAllowed = [NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    });
+    NSString *term = [[NSString stringWithFormat:@"%@ %@", title, artist]
+        stringByAddingPercentEncodingWithAllowedCharacters:queryAllowed];
+    if (term.length == 0) return nil;
+    NSString *urlString = [NSString stringWithFormat:
+        @"https://itunes.apple.com/search?term=%@&media=music&entity=song&limit=20&country=jp&lang=ja_jp",
+        term];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) return nil;
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = timeout;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = timeout;
+    configuration.timeoutIntervalForResource = timeout;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    __block NSData *responseData = nil;
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                            completionHandler:^(NSData *data,
+                                                                NSURLResponse *response,
+                                                                NSError *error) {
+        if (!error && [response isKindOfClass:NSHTTPURLResponse.class] &&
+            [(NSHTTPURLResponse *)response statusCode] >= 200 &&
+            [(NSHTTPURLResponse *)response statusCode] < 300) {
+            responseData = data;
+        }
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+    long long waitNanos = (long long)((timeout + 0.15) * NSEC_PER_SEC);
+    if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, waitNanos)) != 0) {
+        [task cancel];
+        [session invalidateAndCancel];
+        return nil;
+    }
+    [session finishTasksAndInvalidate];
+
+    NSDictionary *root = responseData.length > 0
+        ? [NSJSONSerialization JSONObjectWithData:responseData options:0 error:NULL] : nil;
+    NSArray *results = [root isKindOfClass:NSDictionary.class] ? root[@"results"] : nil;
+    if (![results isKindOfClass:NSArray.class]) return nil;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *bestByIdentity = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *scoreByIdentity = [NSMutableDictionary dictionary];
+    NSSet *inputVersions = TLIdentityVersionTags(title);
+    NSUInteger index = 0;
+    for (NSDictionary *item in results) {
+        if (![item isKindOfClass:NSDictionary.class] ||
+            ![item[@"kind"] isEqual:@"song"]) {
+            index++;
+            continue;
+        }
+        NSString *candidateTitle = [item[@"trackName"] isKindOfClass:NSString.class]
+            ? item[@"trackName"] : @"";
+        NSString *candidateArtist = [item[@"artistName"] isKindOfClass:NSString.class]
+            ? item[@"artistName"] : @"";
+        NSString *candidateAlbum = [item[@"collectionName"] isKindOfClass:NSString.class]
+            ? item[@"collectionName"] : @"";
+        long long candidateDuration = [item[@"trackTimeMillis"] longLongValue];
+        long long expectedDuration = llround(duration * 1000.0);
+        long long delta = llabs(expectedDuration - candidateDuration);
+        if (candidateTitle.length == 0 || candidateArtist.length == 0 ||
+            candidateDuration <= 0 || delta > 15000 ||
+            ![TLIdentityVersionTags(candidateTitle) isSubsetOfSet:inputVersions]) {
+            index++;
+            continue;
+        }
+        int durationPoints = delta <= 3000 ? 40 : (delta <= 8000 ? 32 : 20);
+        int titlePoints = (int)(TLIdentitySimilarity(title, candidateTitle) * 35.0);
+        int artistPoints = (int)(TLIdentitySimilarity(artist, candidateArtist) * 20.0);
+        int albumPoints = (int)(TLIdentitySimilarity(album, candidateAlbum) * 20.0);
+        int rankPoints = (int)MAX(0, 10 - (long long)index);
+        int score = durationPoints + titlePoints + artistPoints + albumPoints + rankPoints;
+        NSString *identityKey = [NSString stringWithFormat:@"%@|%@",
+                                 TLIdentityNormalize(candidateTitle),
+                                 TLIdentityNormalize(candidateArtist)];
+        if (score > scoreByIdentity[identityKey].intValue) {
+            bestByIdentity[identityKey] = @{
+                @"title": candidateTitle,
+                @"artist": candidateArtist,
+                @"album": candidateAlbum,
+                @"durationMs": @(candidateDuration),
+                @"appleMusicID": item[@"trackId"] ?: @0,
+                @"score": @(score),
+            };
+            scoreByIdentity[identityKey] = @(score);
+        }
+        index++;
+    }
+
+    NSArray<NSDictionary *> *ranked = [bestByIdentity.allValues sortedArrayUsingComparator:
+        ^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+        return [right[@"score"] compare:left[@"score"]];
+    }];
+    NSDictionary *best = ranked.firstObject;
+    NSInteger score = [best[@"score"] integerValue];
+    NSInteger secondScore = ranked.count > 1 ? [ranked[1][@"score"] integerValue] : NSIntegerMin;
+    if (!best || score < 50 ||
+        (score < 75 && secondScore != NSIntegerMin && score - secondScore < 5)) return nil;
+    return best;
+}
+
+static NSDictionary *TLIdentityLookupAppleMusicID(NSString *appleMusicID,
+                                                   NSTimeInterval timeout) {
+    if (NSThread.isMainThread || appleMusicID.length == 0 || timeout <= 0) return nil;
+    NSCharacterSet *digits = NSCharacterSet.decimalDigitCharacterSet;
+    if ([appleMusicID rangeOfCharacterFromSet:digits.invertedSet].location != NSNotFound) {
+        return nil;
+    }
+
+    NSArray<NSString *> *storefronts = @[@"jp", @"us", @"kr"];
+    NSTimeInterval perStorefront = MAX(0.2, timeout / storefronts.count);
+    for (NSString *storefront in storefronts) {
+        NSString *urlString = [NSString stringWithFormat:
+            @"https://itunes.apple.com/lookup?id=%@&entity=song&country=%@",
+            appleMusicID, storefront];
+        NSURL *url = [NSURL URLWithString:urlString];
+        if (!url) continue;
+
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.HTTPMethod = @"GET";
+        request.timeoutInterval = perStorefront;
+        [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        NSURLSessionConfiguration *configuration =
+            [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = perStorefront;
+        configuration.timeoutIntervalForResource = perStorefront;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSData *responseData = nil;
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                                completionHandler:^(NSData *data,
+                                                                    NSURLResponse *response,
+                                                                    NSError *error) {
+            if (!error && [response isKindOfClass:NSHTTPURLResponse.class] &&
+                [(NSHTTPURLResponse *)response statusCode] >= 200 &&
+                [(NSHTTPURLResponse *)response statusCode] < 300) {
+                responseData = data;
+            }
+            dispatch_semaphore_signal(semaphore);
+        }];
+        [task resume];
+        long long waitNanos = (long long)((perStorefront + 0.1) * NSEC_PER_SEC);
+        if (dispatch_semaphore_wait(semaphore,
+                                    dispatch_time(DISPATCH_TIME_NOW, waitNanos)) != 0) {
+            [task cancel];
+            [session invalidateAndCancel];
+            continue;
+        }
+        [session finishTasksAndInvalidate];
+
+        NSDictionary *root = responseData.length > 0
+            ? [NSJSONSerialization JSONObjectWithData:responseData options:0 error:NULL] : nil;
+        NSArray *results = [root isKindOfClass:NSDictionary.class] ? root[@"results"] : nil;
+        NSDictionary *item = [results isKindOfClass:NSArray.class] ? results.firstObject : nil;
+        if (![item isKindOfClass:NSDictionary.class] ||
+            ![item[@"kind"] isEqual:@"song"] ||
+            [item[@"trackName"] length] == 0 || [item[@"artistName"] length] == 0) {
+            continue;
+        }
+        return @{
+            @"title": item[@"trackName"],
+            @"artist": item[@"artistName"],
+            @"album": item[@"collectionName"] ?: @"",
+            @"durationMs": item[@"trackTimeMillis"] ?: @0,
+            @"appleMusicID": item[@"trackId"] ?: appleMusicID,
+            @"storefront": storefront,
+            @"score": @100,
+        };
+    }
+    return nil;
+}
+
+@implementation TLTrackIdentityResolver
+
++ (NSDictionary<NSString *,id> *)identityForAppleMusicID:(NSString *)appleMusicID
+                                                  timeout:(NSTimeInterval)timeout {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        TLIdentityLock = [[NSLock alloc] init];
+        TLIdentityCache = [NSMutableDictionary dictionary];
+    });
+    NSString *key = [NSString stringWithFormat:@"apple-id|%@", appleMusicID ?: @""];
+    [TLIdentityLock lock];
+    NSDictionary *cached = TLIdentityCache[key];
+    [TLIdentityLock unlock];
+    if (cached) return cached;
+
+    NSDictionary *identity = TLIdentityLookupAppleMusicID(appleMusicID, timeout);
+    if (!identity) return nil;
+    [TLIdentityLock lock];
+    if (TLIdentityCache.count >= 256) [TLIdentityCache removeAllObjects];
+    TLIdentityCache[key] = identity;
+    [TLIdentityLock unlock];
+    return identity;
+}
+
++ (NSDictionary<NSString *,id> *)identityForArtist:(NSString *)artist
+                                             title:(NSString *)title
+                                             album:(NSString *)album
+                                          duration:(double)duration
+                                           timeout:(NSTimeInterval)timeout {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        TLIdentityLock = [[NSLock alloc] init];
+        TLIdentityCache = [NSMutableDictionary dictionary];
+    });
+    NSString *safeArtist = artist ?: @"";
+    NSString *safeTitle = title ?: @"";
+    NSString *safeAlbum = album ?: @"";
+    NSString *key = TLIdentityCacheKey(safeArtist, safeTitle, safeAlbum, duration);
+    [TLIdentityLock lock];
+    NSDictionary *cached = TLIdentityCache[key];
+    [TLIdentityLock unlock];
+    if (cached) return cached;
+
+    NSDictionary *identity = TLIdentitySearch(safeArtist, safeTitle, safeAlbum,
+                                               duration, timeout);
+    if (!identity) return nil;
+    [TLIdentityLock lock];
+    if (TLIdentityCache.count >= 256) [TLIdentityCache removeAllObjects];
+    TLIdentityCache[key] = identity;
+    [TLIdentityLock unlock];
+    return identity;
+}
+
+@end
