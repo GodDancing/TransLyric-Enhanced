@@ -24,6 +24,14 @@ typedef NS_ENUM(NSInteger, TLTranslationType) {
 
 @interface TLTTML : NSObject
 
+/// Original paragraph text and start times, for validating translation releases.
++ (NSArray<NSDictionary *> *)originalLineEvidenceInTTML:(NSString *)ttml;
+
+/// Converts official Chinese metadata translations to the existing bilingual
+/// text layout, preserving the original paragraphs and timed word spans.
++ (nullable NSString *)inlineOfficialChineseTranslationsInTTML:(NSString *)ttml
+                                                        style:(TLTranslationStyle)style;
+
 /// Reads the root xml:lang attribute. Returns nil when the TTML cannot be parsed.
 + (nullable NSString *)languageFromTTML:(NSString *)ttml;
 

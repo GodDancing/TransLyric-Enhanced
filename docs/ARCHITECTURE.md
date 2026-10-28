@@ -6,7 +6,8 @@ TransLyric Enhanced 运行在 Apple Music 进程内，主要流程如下：
 
 1. 从 `MPModelSong`、`MPNowPlayingInfoCenter` 和 MediaRemote 收集标题、歌手、时长等元数据。
 2. 通过 iTunes 区域目录和本地化标题候选解析歌曲身份。
-3. 在网易云音乐与 QQ 音乐中搜索歌曲，获取 LRC、YRC、QRC 和译文。
+3. 并发查询 Apple 官方逐字歌词、网易云音乐和 QQ 音乐，按来源顺序获取 LRC、YRC、QRC、
+   官方译文或逐字时间轴。
 4. 将 provider 时间轴与 Apple Music 歌词行对齐。
 5. 对 TTML 路径直接改写并注入译文；对非流式歌词在文本测量和渲染入口追加译文。
 6. 将可复用的歌词、译文和重建 TTML 写入本地缓存。
@@ -43,6 +44,19 @@ Apple Music 元数据
 翻译请求的 `auto` 策略先网易云、后 QQ，因为该路径要求候选同时具有可用歌词和官方译文。
 TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple 已有行级时间时优先 QQ QRC
 以补足词级时间；Apple 完全没有时间轴时优先网易云，因为行级 YRC/LRC 也可能满足重建需求。
+`TLLyricsRace` 允许较快的可用 provider 在短暂优先级宽限期后先返回，避免较慢的首选来源拖住
+首次播放。
+
+### Apple 官方译文
+
+`TLAppleMusicIdentity` 只接受歌曲目录 ID，拒绝专辑、资料库和不透明标识。`TLAppleLyricsSession`
+读取用户在设置页手动填写的开发者 Token、Media-User-Token 和账号地区，不观察或改写 Music 的
+网络请求。凭据保存在独立的本地 plist 中，权限为 `0600`，诊断只暴露是否可用和账号地区。
+
+官方响应中的中文译文按 `am:key` 映射到原始段落。`TLTTML` 将译文追加到原行，保留原始文本、
+逐词 span 和 `begin`/`end` 时间；没有匹配 ID 或译文时返回空结果，让调用方继续使用 provider
+路径。`TLTranslationEvidence` 在时长接近但标题/歌手证据不足时，用原始歌词文本和时间线覆盖率
+判断候选是否可信。
 
 ## 两条歌词路径
 
@@ -51,7 +65,7 @@ TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple
 入口是 `MPModelLyrics -setTTML:`，实际顺序如下：
 
 1. `TLTTMLBuilder` 判断 TTML 是否缺少词级时间或完整时间轴。
-2. 低质量且功能开启时，通过身份解析和 provider 匹配获取 YRC/QRC。
+2. 低质量且功能开启时，并发通过身份解析和 provider 匹配获取 Apple 官方逐字歌词、YRC 或 QRC。
 3. QQ QRC 由 `TLQRC` 解密和解压，随后转换为本地逐行、逐词结构。
 4. 只有 provider 覆盖率、首尾时间和重建输出通过校验时才替换原 TTML。
 5. `TLTTML` 读取最终 TTML 的行时间和语言，注入普通译文或 `x-bg` 和声。
@@ -78,6 +92,7 @@ TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple
 - 重建 TTML：`translations/ttml/<sha1>.ttml`。
 - 预加载日志：缓存根目录下的 `preload.log`，上限 1 MB，超出后保留最后 512 KB。
 - 内存日志通过 Darwin 通知桥接到设置面板，也会镜像到 Music 的偏好快照。
+- 匹配诊断按歌曲元数据隔离，避免切歌后旧请求覆盖当前播放信息。
 
 缓存内容都可以重新生成，清除缓存不会影响插件设置。
 
@@ -85,6 +100,7 @@ TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple
 
 - 主线程：Music hook、视图状态、布局交接。
 - 翻译队列：搜索、网络请求、解析、对齐和缓存读写。
+- provider 竞速队列：Apple、网易云和 QQ 并行请求，由 `TLLyricsRace` 汇总首个可用结果。
 - 专辑解析队列：iTunes 区域目录查询。
 - 日志队列：串行写入 `preload.log`。
 

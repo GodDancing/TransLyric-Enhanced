@@ -1,4 +1,6 @@
 #import "lycRootListController.h"
+#import "TLSourceListController.h"
+#import "TLAppleCredentialsController.h"
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -40,6 +42,30 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
 }
 
 @implementation lycRootListController
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *specifier = [self specifierAtIndexPath:indexPath];
+    NSString *identifier = [specifier identifier];
+    if ([identifier isEqualToString:@"appleCredentialsCell"]) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        UINavigationController *navigation = [[UINavigationController alloc]
+            initWithRootViewController:[[TLAppleCredentialsController alloc] init]];
+        navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:navigation animated:YES completion:nil];
+        return;
+    }
+    NSString *sourceKey = [identifier isEqualToString:@"ttmlSourceCell"] ? @"TTMLSource" :
+        ([identifier isEqualToString:@"translationSourceCell"] ? @"TranslationSource" : nil);
+    if (sourceKey) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        TLSourceListController *editor = [[TLSourceListController alloc] initWithSourceKey:sourceKey];
+        UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:editor];
+        navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:navigation animated:YES completion:nil];
+        return;
+    }
+    [super tableView:tableView didSelectRowAtIndexPath:indexPath];
+}
 
 - (NSArray *)specifiers {
     if (!_specifiers) {
@@ -171,6 +197,7 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
 - (void)copyPreloadLog { [self copyPreloadLog:nil]; }
 - (void)clearPreloadLog { [self clearPreloadLog:nil]; }
 - (void)clearLog { [self clearLog:nil]; }
+- (void)viewMatchDiagnostics { [self viewMatchDiagnostics:nil]; }
 
 - (void)refreshLog:(PSSpecifier *)specifier {
     [self requestDumpWithCompletion:^(NSString *log, BOOL changed) {
@@ -268,6 +295,7 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
 
         NSArray<NSString *> *needles = @[
             @"setTTML", @"firstplay", @"ttmlbuilder",
+            @"apple.official", @"apple official",
             @"builder quality", @"builder fetch ", @"builder identity.",
             @"builder identity.bridge", @"builder accept", @"builder album.",
             @"builder qq lyric", @"builder qq search", @"builder qq candidate",
@@ -406,6 +434,23 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
     [self updateLastHookCell];
     [self showAlertWithTitle:@"已清空"
                      message:@"已清空内存日志和落盘快照。"];
+}
+
+- (void)viewMatchDiagnostics:(PSSpecifier *)specifier {
+    NSString *before = TLReadMatchDiagnosticsFromHostPrefs();
+    [self postDarwinNotification:TLMatchDiagnosticsNotification];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *result = nil;
+        for (int i = 0; i < 14; i++) {
+            usleep(150 * 1000);
+            NSString *now = TLReadMatchDiagnosticsFromHostPrefs();
+            if (now.length > 0 && ![now isEqualToString:before ?: @""]) { result = now; break; }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showAlertWithTitle:result.length > 0 ? @"当前匹配信息" : @"未连接"
+                             message:result.length > 0 ? result : @"没有收到 Music 的诊断快照。请先打开 Music 播放歌曲，再点击查看。"];
+        });
+    });
 }
 
 // MARK: - Translation cache actions (must match Root.plist `action` values)

@@ -534,6 +534,102 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
 
 @implementation TLTTML
 
++ (NSArray<NSDictionary *> *)originalLineEvidenceInTTML:(NSString *)ttml {
+    NSData *data = [ttml dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) return @[];
+    xmlDocPtr doc = xmlReadMemory(data.bytes, (int)data.length, "reference.ttml", NULL, XML_PARSE_NONET);
+    if (!doc) return @[];
+    xmlXPathContextPtr context = xmlXPathNewContext(doc);
+    xmlXPathObjectPtr result = context ? xmlXPathEvalExpression((const xmlChar *)
+        "//*[local-name()='body']//*[local-name()='p']", context) : NULL;
+    NSMutableArray *lines = [NSMutableArray array];
+    if (result && result->nodesetval) {
+        for (int i = 0; i < result->nodesetval->nodeNr; i++) {
+            xmlNodePtr p = result->nodesetval->nodeTab[i];
+            if (TLParagraphLooksLikeCredit(p)) continue;
+            xmlChar *text = xmlNodeGetContent(p);
+            xmlChar *begin = TLGetAttributeByLocalName(p, "begin");
+            if (text && begin) [lines addObject:@{
+                @"text":[NSString stringWithUTF8String:(const char *)text] ?: @"",
+                @"time":@(TLClockSeconds([NSString stringWithUTF8String:(const char *)begin]))}];
+            if (text) xmlFree(text);
+            if (begin) xmlFree(begin);
+        }
+    }
+    if (result) xmlXPathFreeObject(result);
+    if (context) xmlXPathFreeContext(context);
+    xmlFreeDoc(doc);
+    return lines;
+}
+
++ (NSString *)inlineOfficialChineseTranslationsInTTML:(NSString *)ttml
+                                                style:(TLTranslationStyle)style {
+    NSData *input = [ttml dataUsingEncoding:NSUTF8StringEncoding];
+    if (!input.length) return nil;
+    xmlDocPtr doc = xmlReadMemory(input.bytes, (int)input.length, "official.ttml", NULL,
+                                 XML_PARSE_NONET);
+    if (!doc) return nil;
+    xmlXPathContextPtr context = xmlXPathNewContext(doc);
+    if (!context) { xmlFreeDoc(doc); return nil; }
+    xmlXPathObjectPtr blocks = xmlXPathEvalExpression((const xmlChar *)
+        "/*[local-name()='tt']/*[local-name()='head']//*[local-name()='translations']/*[local-name()='translation']", context);
+    NSMutableDictionary<NSString *, NSString *> *byKey = [NSMutableDictionary dictionary];
+    if (blocks && blocks->nodesetval) {
+        for (int i = 0; i < blocks->nodesetval->nodeNr; i++) {
+            xmlNodePtr block = blocks->nodesetval->nodeTab[i];
+            xmlChar *lang = xmlGetNsProp(block, (const xmlChar *)"lang", kXMLLangNamespace);
+            NSString *language = lang ? [[NSString stringWithUTF8String:(const char *)lang] lowercaseString] : @"";
+            if (lang) xmlFree(lang);
+            if (![language hasPrefix:@"zh-hans"] && ![language isEqual:@"zh-cn"] && ![language isEqual:@"zh"]) continue;
+            for (xmlNodePtr node = block->children; node; node = node->next) {
+                if (node->type != XML_ELEMENT_NODE || xmlStrcmp(node->name, (const xmlChar *)"text")) continue;
+                xmlChar *key = xmlGetProp(node, (const xmlChar *)"for");
+                xmlChar *text = xmlNodeGetContent(node);
+                if (key && text) {
+                    NSString *value = [NSString stringWithUTF8String:(const char *)text];
+                    if ([value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+                        byKey[[NSString stringWithUTF8String:(const char *)key]] = value;
+                    }
+                }
+                if (key) xmlFree(key);
+                if (text) xmlFree(text);
+            }
+        }
+    }
+    if (blocks) xmlXPathFreeObject(blocks);
+    // iOS 16 can select the metadata translation as its display text. Remove
+    // this alternative after extracting it, then use the proven text layout.
+    xmlXPathObjectPtr wrappers = xmlXPathEvalExpression((const xmlChar *)
+        "/*[local-name()='tt']/*[local-name()='head']//*[local-name()='translations']", context);
+    if (wrappers && wrappers->nodesetval) {
+        for (int i = wrappers->nodesetval->nodeNr - 1; i >= 0; i--) {
+            xmlNodePtr node = wrappers->nodesetval->nodeTab[i];
+            xmlUnlinkNode(node);
+            xmlFreeNode(node);
+        }
+    }
+    if (wrappers) xmlXPathFreeObject(wrappers);
+    xmlXPathFreeContext(context);
+    xmlChar *memory = NULL;
+    int size = 0;
+    xmlDocDumpMemory(doc, &memory, &size);
+    xmlFreeDoc(doc);
+    NSString *base = memory && size > 0 ? [[NSString alloc] initWithBytes:memory
+        length:(NSUInteger)size encoding:NSUTF8StringEncoding] : nil;
+    if (memory) xmlFree(memory);
+    if (!base.length || !byKey.count) return nil;
+    __block NSUInteger matched = 0;
+    NSString *output = [self rewriteTTML:base strategy:TLInjectionStrategyText
+        provider:^NSString *(NSUInteger index, xmlNodePtr paragraph) {
+            xmlChar *key = TLGetAttributeByLocalName(paragraph, "key");
+            NSString *value = key ? byKey[[NSString stringWithUTF8String:(const char *)key]] : nil;
+            if (key) xmlFree(key);
+            if (value.length) matched++;
+            return value;
+        } style:style type:TLTranslationTypeSubtitle];
+    return matched > 0 ? output : nil;
+}
+
 + (NSString *)languageFromTTML:(NSString *)ttml {
     if (ttml.length == 0) {
         return nil;

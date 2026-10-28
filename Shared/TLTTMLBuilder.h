@@ -13,6 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// thread.
 @interface TLTTMLBuilder : NSObject
 
++ (void)beginPlaybackMetadata:(NSDictionary *)metadata;
++ (void)recordTranslationProvider:(nullable NSString *)provider state:(NSString *)state;
++ (NSDictionary *)currentReplacementInfo;
++ (NSDictionary *)ttmlDiagnosticsForMetadata:(NSDictionary *)metadata;
+
 /// YES when the TTML has no word-level timing, has no timing at all, or has
 /// untimed paragraphs. This is intentionally conservative: word-timed Apple
 /// lyrics are never considered low quality in this version.
@@ -22,7 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)durationHintFromTTML:(NSString *)ttml;
 
 /// Returns a replacement TTML for `ttml`, or nil when:
-/// - `ttml` is already word-timed,
+/// - `ttml` is already word-timed (unless Apple is preferred and its official
+///   Chinese translation is missing),
 /// - no provider lyrics could be matched,
 /// - the provider only has line timing while Apple already has line timing,
 /// - or building/validation fails.
@@ -34,6 +40,14 @@ NS_ASSUME_NONNULL_BEGIN
                                         title:(nullable NSString *)title
                                         album:(nullable NSString *)album
                                      duration:(double)duration;
+
+/// Provider used by the most recent successful TTML build/cache hit in Music.
++ (nullable NSString *)lastWordTimingProvider;
++ (void)clearLastWordTimingProvider;
++ (void)recordNativeTTMLIfWordTimed:(NSString *)ttml;
++ (void)recordOriginalTTML:(NSString *)ttml;
++ (void)recordFinalTTML:(NSString *)ttml;
++ (NSDictionary *)ttmlDiagnostics;
 
 + (nullable NSString *)replacementTTMLForTTML:(NSString *)ttml
                                         artist:(nullable NSString *)artist

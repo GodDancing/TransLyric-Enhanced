@@ -8,6 +8,14 @@
 static NSLock *TLIdentityLock;
 static NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *TLIdentityCache;
 
+static void TLIdentityEnsureCache(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        TLIdentityLock = [[NSLock alloc] init];
+        TLIdentityCache = [NSMutableDictionary dictionary];
+    });
+}
+
 static NSString *TLIdentityNormalize(NSString *value) {
     NSString *normalized = [[value precomposedStringWithCompatibilityMapping] lowercaseString];
     NSMutableString *result = [NSMutableString stringWithCapacity:normalized.length];
@@ -101,7 +109,8 @@ static NSString *TLIdentityCacheKey(NSString *artist, NSString *title,
 
 static NSDictionary *TLIdentitySearch(NSString *artist, NSString *title,
                                       NSString *album, double duration,
-                                      NSTimeInterval timeout) {
+                                      NSTimeInterval timeout, NSString *country,
+                                      BOOL strictCatalog, BOOL searchAlbum) {
     if (NSThread.isMainThread || artist.length == 0 || title.length == 0 || duration <= 0 ||
         timeout <= 0) return nil;
 
@@ -111,12 +120,13 @@ static NSDictionary *TLIdentitySearch(NSString *artist, NSString *title,
         queryAllowed = [NSCharacterSet characterSetWithCharactersInString:
             @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
     });
-    NSString *term = [[NSString stringWithFormat:@"%@ %@", title, artist]
+    NSString *term = [[NSString stringWithFormat:@"%@ %@", title,
+                      searchAlbum ? album : artist]
         stringByAddingPercentEncodingWithAllowedCharacters:queryAllowed];
     if (term.length == 0) return nil;
     NSString *urlString = [NSString stringWithFormat:
-        @"https://itunes.apple.com/search?term=%@&media=music&entity=song&limit=20&country=jp&lang=ja_jp",
-        term];
+        @"https://itunes.apple.com/search?term=%@&media=music&entity=song&limit=20&country=%@&lang=ja_jp",
+        term, country];
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) return nil;
 
@@ -180,6 +190,16 @@ static NSDictionary *TLIdentitySearch(NSString *artist, NSString *title,
             index++;
             continue;
         }
+        if (strictCatalog &&
+            (delta > 3000 ||
+             ![TLIdentityNormalize(title) isEqual:TLIdentityNormalize(candidateTitle)] ||
+             ![TLIdentityVersionTags(candidateTitle) isEqualToSet:inputVersions] ||
+             (![TLIdentityNormalize(artist) isEqual:TLIdentityNormalize(candidateArtist)] &&
+              !(album.length > 0 &&
+                [TLIdentityNormalize(album) isEqual:TLIdentityNormalize(candidateAlbum)])))) {
+            index++;
+            continue;
+        }
         int durationPoints = delta <= 3000 ? 40 : (delta <= 8000 ? 32 : 20);
         int titlePoints = (int)(TLIdentitySimilarity(title, candidateTitle) * 35.0);
         int artistPoints = (int)(TLIdentitySimilarity(artist, candidateArtist) * 20.0);
@@ -197,6 +217,7 @@ static NSDictionary *TLIdentitySearch(NSString *artist, NSString *title,
                 @"durationMs": @(candidateDuration),
                 @"appleMusicID": item[@"trackId"] ?: @0,
                 @"score": @(score),
+                @"storefront": country,
             };
             scoreByIdentity[identityKey] = @(score);
         }
@@ -208,6 +229,9 @@ static NSDictionary *TLIdentitySearch(NSString *artist, NSString *title,
         return [right[@"score"] compare:left[@"score"]];
     }];
     NSDictionary *best = ranked.firstObject;
+    // Different artists/recordings passing the same constraints remain
+    // ambiguous. Search rank is not evidence that one is the playing song.
+    if (strictCatalog && ranked.count > 1) return nil;
     NSInteger score = [best[@"score"] integerValue];
     NSInteger secondScore = ranked.count > 1 ? [ranked[1][@"score"] integerValue] : NSIntegerMin;
     if (!best || score < 50 ||
@@ -290,11 +314,7 @@ static NSDictionary *TLIdentityLookupAppleMusicID(NSString *appleMusicID,
 
 + (NSDictionary<NSString *,id> *)identityForAppleMusicID:(NSString *)appleMusicID
                                                   timeout:(NSTimeInterval)timeout {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        TLIdentityLock = [[NSLock alloc] init];
-        TLIdentityCache = [NSMutableDictionary dictionary];
-    });
+    TLIdentityEnsureCache();
     NSString *key = [NSString stringWithFormat:@"apple-id|%@", appleMusicID ?: @""];
     [TLIdentityLock lock];
     NSDictionary *cached = TLIdentityCache[key];
@@ -315,11 +335,7 @@ static NSDictionary *TLIdentityLookupAppleMusicID(NSString *appleMusicID,
                                              album:(NSString *)album
                                           duration:(double)duration
                                            timeout:(NSTimeInterval)timeout {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        TLIdentityLock = [[NSLock alloc] init];
-        TLIdentityCache = [NSMutableDictionary dictionary];
-    });
+    TLIdentityEnsureCache();
     NSString *safeArtist = artist ?: @"";
     NSString *safeTitle = title ?: @"";
     NSString *safeAlbum = album ?: @"";
@@ -330,7 +346,42 @@ static NSDictionary *TLIdentityLookupAppleMusicID(NSString *appleMusicID,
     if (cached) return cached;
 
     NSDictionary *identity = TLIdentitySearch(safeArtist, safeTitle, safeAlbum,
-                                               duration, timeout);
+                                               duration, timeout, @"jp", NO, NO);
+    if (!identity) return nil;
+    [TLIdentityLock lock];
+    if (TLIdentityCache.count >= 256) [TLIdentityCache removeAllObjects];
+    TLIdentityCache[key] = identity;
+    [TLIdentityLock unlock];
+    return identity;
+}
+
++ (NSDictionary<NSString *,id> *)catalogIdentityForArtist:(NSString *)artist
+                                                   title:(NSString *)title
+                                                   album:(NSString *)album
+                                                duration:(double)duration
+                                                 timeout:(NSTimeInterval)timeout {
+    if (NSThread.isMainThread || title.length == 0 || artist.length == 0 ||
+        duration <= 0 || timeout <= 0) return nil;
+    TLIdentityEnsureCache();
+    NSString *key = [@"strict-catalog|" stringByAppendingString:
+        TLIdentityCacheKey(artist, title, album ?: @"", duration)];
+    [TLIdentityLock lock];
+    NSDictionary *cached = TLIdentityCache[key];
+    [TLIdentityLock unlock];
+    if (cached) return cached;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    NSDictionary *identity = nil;
+    NSArray *plans = @[@[@"us", @NO], @[@"jp", @NO], @[@"us", @YES]];
+    for (NSUInteger i = 0; i < plans.count; i++) {
+        BOOL searchAlbum = [plans[i][1] boolValue];
+        if (searchAlbum && album.length == 0) continue;
+        NSTimeInterval remaining = deadline.timeIntervalSinceNow;
+        if (remaining < 0.2) break;
+        identity = TLIdentitySearch(artist, title, album ?: @"", duration,
+                                    remaining / (plans.count - i),
+                                    plans[i][0], YES, searchAlbum);
+        if (identity) break;
+    }
     if (!identity) return nil;
     [TLIdentityLock lock];
     if (TLIdentityCache.count >= 256) [TLIdentityCache removeAllObjects];

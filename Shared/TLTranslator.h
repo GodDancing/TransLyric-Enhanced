@@ -11,6 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// original lyrics untouched and a later lyrics refresh can pick up the result.
 @interface TLTranslator : NSObject
 
++ (void)registerReferenceTTML:(NSString *)ttml artist:(nullable NSString *)artist
+                       title:(nullable NSString *)title;
+
 /// Starts a background lookup when nothing is cached. Safe to call on every
 /// hook invocation; duplicate work is coalesced per song.
 + (void)prefetchForArtist:(nullable NSString *)artist
@@ -57,6 +60,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)hasCachedTranslationForArtist:(nullable NSString *)artist
                                 title:(nullable NSString *)title
                              duration:(double)duration;
+
+/// Read-only status used by the in-app diagnostics page. The returned
+/// dictionary contains `cached`, `source`, and `state` (`ready`, `cached`,
+/// `pending`, or `missing`). `cached` means the translation exists but its
+/// historical provider candidate details were not recorded.
++ (NSDictionary<NSString *, id> *)diagnosticForArtist:(nullable NSString *)artist
+                                                title:(nullable NSString *)title
+                                             duration:(double)duration;
 
 @end
 

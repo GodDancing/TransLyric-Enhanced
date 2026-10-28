@@ -27,6 +27,7 @@ extern NSString * const TLKeyNativeInjection;
 extern NSString * const TLKeyNativeMode;
 extern NSString * const TLKeyViewLayerTranslation;
 extern NSString * const TLKeyTranslationSource;
+extern NSString * const TLKeyTTMLSource;
 extern NSString * const TLKeyPreloadUpcoming;
 extern NSString * const TLKeyReplaceLowQualityLyrics;
 
@@ -59,6 +60,7 @@ extern NSString * const TLPlaceholderText;
 extern NSString * const TLDumpNotification;
 extern NSString * const TLDumpDoneNotification;
 extern NSString * const TLClearNotification;
+extern NSString * const TLMatchDiagnosticsNotification;
 
 // Log file candidates, in priority order. Both the tweak and the preference
 // bundle use the same list; the tweak writes to the first writable path and
@@ -99,8 +101,11 @@ void TLMatchTrace(NSString *format, ...);
 // Music app's own preference domain, which cfprefsd brokers across processes.
 extern NSString * const TLHostPrefsDomain;
 extern NSString * const TLSnapshotPrefKey;
+extern NSString * const TLMatchDiagnosticsPrefKey;
 BOOL TLWriteSnapshotToHostPrefs(NSString *text);
 void TLClearHostPrefsSnapshot(void);
+BOOL TLWriteMatchDiagnosticsToHostPrefs(NSString *text);
+NSString * _Nullable TLReadMatchDiagnosticsFromHostPrefs(void);
 
 // Returns whichever snapshot (file or cfprefs) has the newest "# seq:" line.
 NSString * _Nullable TLReadLatestSnapshot(void);

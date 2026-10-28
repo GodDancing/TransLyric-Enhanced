@@ -15,7 +15,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = TransLyricEnhanced
 
-TransLyricEnhanced_FILES = Tweak.xm Shared/TLConstants.m Shared/TLLogStore.m Shared/TLTTML.m Shared/TLTranslator.m Shared/TLTTMLBuilder.m Shared/TLQRC.c Shared/TLAlbumResolver.m Shared/TLTrackIdentityResolver.m Shared/TLNativeAnimationInspector.swift
+TransLyricEnhanced_FILES = Tweak.xm Shared/TLDiagnostics.m Shared/TLConstants.m Shared/TLLogStore.m Shared/TLTTML.m Shared/TLTranslator.m Shared/TLTranslationEvidence.m Shared/TLLyricsRace.m Shared/TLTTMLBuilder.m Shared/TLQRC.c Shared/TLAlbumResolver.m Shared/TLTrackIdentityResolver.m Shared/TLAppleLyricsSession.m Shared/TLAppleMusicIdentity.m Shared/TLNativeAnimationInspector.swift
 TransLyricEnhanced_CFLAGS = -fobjc-arc -I$(SYSROOT)/usr/include/libxml2
 TransLyricEnhanced_LDFLAGS = -lroothide -lxml2 -lz
 TransLyricEnhanced_FRAMEWORKS = UIKit Foundation MediaPlayer AVFoundation

@@ -4,7 +4,7 @@
 
 ## `Tweak.xm`
 
-主注入入口。负责 Music 类和方法的 hook、元数据收集、歌词注入、视图层处理、前奏/间奏布局状态机、日志桥接以及原生动画残留状态恢复。
+主注入入口。负责 Music 类和方法的 hook、元数据收集、歌词注入、视图层处理、前奏/间奏布局状态机、日志桥接以及原生动画残留状态恢复。官方译文、provider 竞速和播放诊断也在这里接入歌词处理链路。
 
 来源关系：项目骨架来自 `j1ans/TransLyric`；当前 hook、TTML 写入、视图处理和布局状态机为
 iOS 本地扩展。AMPP 不提供可直接复用的 iOS 运行时实现。
@@ -22,6 +22,41 @@ iOS 本地扩展。AMPP 不提供可直接复用的 iOS 运行时实现。
 来源关系：标题、歌手、时长和版本评分的基础公式及阈值适配移植自 AMPP-Lyrics 的
 `DirectLyricsRepository`。候选排名回退也以其为来源，但增加了更严格的时长和歌手保护。搜索
 计划、provider 请求、歌词解析、翻译合并、缓存和对齐是本地 Objective-C 实现。
+
+## `Shared/TLLyricsRace`
+
+并行管理 Apple 官方歌词、网易云和 QQ 的请求状态，按用户配置的来源顺序等待短暂宽限期，并
+返回首个通过校验的可用结果。较快但非首选的 provider 不会因为其他请求仍在等待而阻塞播放。
+
+来源关系：本地独立实现。
+
+## `Shared/TLTranslationEvidence`
+
+在候选标题、歌手或时长证据不完全一致时，比较 Apple 原始歌词与 provider 歌词的文本和时间线
+覆盖率，防止仅凭接近时长接受现场版、错误版本或无关歌曲。
+
+来源关系：本地独立实现。
+
+## `Shared/TLAppleMusicIdentity`
+
+从 Music 模型、URL 和 Now Playing 信息中提取严格的歌曲目录 ID，拒绝专辑 ID、资料库 ID、
+厂商 ID 和模糊标识。
+
+来源关系：本地独立实现。
+
+## `Shared/TLAppleLyricsSession`
+
+保存设置页手动填写的 Apple 官方歌词凭据。凭据使用独立本地 plist 和 `0600` 权限，不观察
+Music 网络请求，也不会出现在诊断日志中。
+
+来源关系：本地独立实现。
+
+## `Shared/TLDiagnostics`
+
+提供匹配轨迹、TTML 处理状态、当前歌曲元数据和播放诊断快照。诊断按歌曲身份隔离，切歌后不会
+把旧请求结果标成当前歌曲。
+
+来源关系：本地独立实现。
 
 ## `Shared/TLTTML`
 
@@ -75,7 +110,7 @@ Apple TTML 生成是本地 Objective-C 独立实现，不是源码移植。
 
 ## `TransLyricPref`
 
-PreferenceLoader 设置面板。源码目录沿用上游名称，构建产物为 `TransLyricEnhancedPref.bundle`。提供开关、翻译来源、和声样式、缓存管理和诊断复制功能。
+PreferenceLoader 设置面板。源码目录沿用上游名称，构建产物为 `TransLyricEnhancedPref.bundle`。提供开关、provider 来源顺序、Apple 凭据、和声样式、缓存管理和诊断复制功能。
 
 来源关系：目录名来自 `j1ans/TransLyric`；当前 bundle 身份、设置项、缓存和诊断实现为本地扩展。
 
@@ -83,6 +118,10 @@ PreferenceLoader 设置面板。源码目录沿用上游名称，构建产物为
 
 - `TLReservePolicyTests.c`：布局与恢复状态机测试。
 - `TLNativeAnimationInspectorTests.swift`：Swift 反射、对象身份和动画数组清理测试。
+- `TLAppleLyricsSessionTests.m`：本地凭据持久化、权限、诊断脱敏和网络 hook 缺失测试。
+- `TLAppleMusicIdentityTests.m`：歌曲目录 ID 提取、歧义拒绝和目录身份测试。
+- `TLOfficialTranslationTests.m`：官方双语 TTML 的原文、逐词时间和译文保留测试。
+- `TLLyricsPipelineTests.m`：provider 竞速、缓存、证据校验、诊断隔离和翻译匹配测试。
 
 ## 上游能力对照
 

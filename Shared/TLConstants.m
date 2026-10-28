@@ -3,7 +3,7 @@
 #import <roothide.h>
 
 NSString * const TLPrefDomain = @"com.goddancing.translyricpref";
-NSString * const TLModuleVersion = @"0.9.2-diag33-98";
+NSString * const TLModuleVersion = @"0.9.3";
 
 NSString *TLModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];
@@ -22,6 +22,7 @@ NSString * const TLKeyNativeInjection = @"NativeInjection";
 NSString * const TLKeyNativeMode = @"NativeMode";
 NSString * const TLKeyViewLayerTranslation = @"ViewLayerTranslation";
 NSString * const TLKeyTranslationSource = @"TranslationSource";
+NSString * const TLKeyTTMLSource = @"TTMLSource";
 NSString * const TLKeyPreloadUpcoming = @"PreloadUpcoming";
 NSString * const TLKeyReplaceLowQualityLyrics = @"ReplaceLowQualityLyrics";
 
@@ -51,6 +52,7 @@ NSString * const TLPlaceholderText = @"【译】";
 NSString * const TLDumpNotification = @"com.goddancing.translyric.dump";
 NSString * const TLDumpDoneNotification = @"com.goddancing.translyric.dump.done";
 NSString * const TLClearNotification = @"com.goddancing.translyric.clear";
+NSString * const TLMatchDiagnosticsNotification = @"com.goddancing.translyric.match-diagnostics";
 NSString * const TLTranslationCacheClearNotification = @"com.goddancing.translyric.cache.clear";
 NSString * const TLTranslationCacheClearDoneNotification = @"com.goddancing.translyric.cache.clear.done";
 
@@ -363,6 +365,7 @@ BOOL TLClearTranslationCache(void) {
 
 NSString * const TLHostPrefsDomain = @"com.apple.Music";
 NSString * const TLSnapshotPrefKey = @"TransLyricEnhancedDebugLogSnapshot";
+NSString * const TLMatchDiagnosticsPrefKey = @"TransLyricEnhancedMatchDiagnostics";
 
 static double TLSequenceFromSnapshot(NSString *text) {
     if (text.length == 0) {
@@ -436,4 +439,24 @@ void TLClearHostPrefsSnapshot(void) {
                              NULL,
                              (__bridge CFStringRef)TLHostPrefsDomain);
     CFPreferencesAppSynchronize((__bridge CFStringRef)TLHostPrefsDomain);
+}
+
+BOOL TLWriteMatchDiagnosticsToHostPrefs(NSString *text) {
+    if (text.length == 0) return NO;
+    CFPreferencesSetAppValue((__bridge CFStringRef)TLMatchDiagnosticsPrefKey,
+                             (__bridge CFStringRef)text,
+                             (__bridge CFStringRef)TLHostPrefsDomain);
+    return CFPreferencesAppSynchronize((__bridge CFStringRef)TLHostPrefsDomain);
+}
+
+NSString * _Nullable TLReadMatchDiagnosticsFromHostPrefs(void) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(
+        (__bridge CFStringRef)TLMatchDiagnosticsPrefKey,
+        (__bridge CFStringRef)TLHostPrefsDomain);
+    if (!value) return nil;
+    if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        return (__bridge_transfer NSString *)value;
+    }
+    CFRelease(value);
+    return nil;
 }

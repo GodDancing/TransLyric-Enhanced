@@ -11,7 +11,7 @@ iOS tweak，基础来自 `j1ans/TransLyric`，歌词匹配和 TTML 重建参考 
 | --- | --- |
 | 项目名 | TransLyric Enhanced |
 | 维护者 | GodDancing |
-| 版本 | `0.9.2-diag33-98` |
+| 版本 | `0.9.3` |
 | Debian 包 ID | `com.goddancing.translyric` |
 | 设置面板 ID | `com.goddancing.translyricpref` |
 | Tweak | `TransLyricEnhanced.dylib` |
@@ -70,6 +70,10 @@ xcrun swiftc \
 - `Shared/TLTTMLBuilder`：低质量 TTML 判定与逐字歌词重建。
 - `Shared/TLTTML`：使用 libxml2 读取、校验和注入译文。
 - `Shared/TLQRC`：QQ QRC 解密与解压。
+- `Shared/TLAppleLyricsSession`：手动配置的 Apple 官方歌词凭据；只写本地 `0600` 文件。
+- `Shared/TLAppleMusicIdentity`：从 Music 模型和播放信息中提取严格校验的歌曲目录 ID。
+- `Shared/TLLyricsRace`、`Shared/TLTranslationEvidence`：并发 provider 竞速与译文证据校验。
+- `Shared/TLDiagnostics`：诊断面板、匹配轨迹和播放诊断快照。
 - `Shared/TLTrackIdentityResolver`、`Shared/TLAlbumResolver`：跨区歌曲身份解析。
 - `Shared/TLReservePolicy`、`Shared/TLNativeAnimationInspector.swift`：前奏、间奏、seek 和
   原生动画状态恢复。
@@ -85,6 +89,9 @@ xcrun swiftc \
 - 不要为了通过单次测试而放宽歌曲时长、歌手、版本标签或 provider 覆盖率门槛。
 - 修改 seek、间奏预留或动画恢复时，同时运行两组主机测试，并在真实 roothide 设备上覆盖自然
   播放、回拖、直接 seek 和连续间奏。
+- 修改官方译文、身份解析或 provider 竞速时，同时运行 `tests/TLApple*Tests.m`、
+  `tests/TLOfficialTranslationTests.m` 和 `tests/TLLyricsPipelineTests.m`。
+- 公开版本号使用 `X.Y.Z`；内部 `diag` 编号和检查点编号只用于诊断记录，不拼进 Debian 版本。
 - 不提交 `archive/`、调试样本、未脱敏日志、SDK、私有框架、签名材料、`tools/` 或构建产物。
 - 不把 Apple 私有头文件、设备标识、版权歌词样本或凭据加入公开树。
 

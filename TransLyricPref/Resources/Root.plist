@@ -84,13 +84,57 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>翻译源</string>
+			<string>TTML 逐字模式</string>
 			<key>footerText</key>
-			<string>自动：先查网易云，失败再查 QQ；指定来源时不跨源回退。切换来源会使用独立的缓存条目。</string>
+			<string>选择低质量歌词重建逐字时间轴的来源。Apple Music 原生会保留系统歌词；网易云和 QQ 会从对应平台获取 YRC/QRC。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSSegmentCell</string>
+			<string>PSLinkCell</string>
+			<key>id</key>
+			<string>ttmlSourceCell</string>
+			<key>label</key>
+			<string>逐字歌词来源</string>
+			<key>key</key>
+			<string>TTMLSource</string>
+			<key>defaults</key>
+			<string>com.goddancing.translyricpref</string>
+			<key>default</key>
+			<string>netease</string>
+			<key>validValues</key>
+			<array>
+				<string>apple</string>
+				<string>netease</string>
+				<string>qq</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>Apple Music 官方 TTML</string>
+				<string>网易云音乐</string>
+				<string>QQ 音乐</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>id</key>
+			<string>appleCredentialsCell</string>
+			<key>label</key>
+			<string>Apple Music Token 设置</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>翻译源</string>
+			<key>footerText</key>
+			<string>优先使用所选平台的逐词歌词；该平台没有可用 TTML 时再尝试另一平台。只有两者都没有逐词结果才保留 Apple 原歌词。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>id</key>
+			<string>translationSourceCell</string>
 			<key>label</key>
 			<string>翻译来源</string>
 			<key>key</key>
@@ -98,16 +142,14 @@
 			<key>defaults</key>
 			<string>com.goddancing.translyricpref</string>
 			<key>default</key>
-			<string>auto</string>
+			<string>netease</string>
 			<key>validValues</key>
 			<array>
-				<string>auto</string>
 				<string>netease</string>
 				<string>qq</string>
 			</array>
 			<key>validTitles</key>
 			<array>
-				<string>自动</string>
 				<string>网易云</string>
 				<string>QQ</string>
 			</array>
@@ -231,6 +273,14 @@
 			<string>复制当前播放诊断</string>
 			<key>action</key>
 			<string>copyPlaybackDiagnostic:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>查看当前匹配信息</string>
+			<key>action</key>
+			<string>viewMatchDiagnostics:</string>
 		</dict>
 		<dict>
 			<key>cell</key>

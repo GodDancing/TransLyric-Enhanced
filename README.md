@@ -3,7 +3,7 @@
 ![platform](https://img.shields.io/badge/platform-iOS%2016.5-2f6f9f)
 ![arch](https://img.shields.io/badge/arch-arm64%20%7C%20arm64e-2f6f9f)
 ![jailbreak](https://img.shields.io/badge/jailbreak-roothide-4f7f5f)
-![version](https://img.shields.io/badge/version-0.9.2--diag33--98-7a5c9e)
+![version](https://img.shields.io/badge/version-0.9.3-7a5c9e)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2f6f9f)
 
 TransLyric Enhanced 是面向 Apple Music 的越狱歌词增强插件，由 **GodDancing** 维护。项目基于
@@ -16,11 +16,17 @@ Tcrrry-Lyrics-Plugin、Desktop Lyrics 上游链。歌曲匹配评分的基础公
 完整仓库关系、模块来源和许可证边界见
 [上游关系与来源边界](docs/UPSTREAM_LINEAGE.md)。
 
-插件直接在设备上请求网易云音乐和 QQ 音乐，为 Apple Music 歌词补充中文译文，并在歌词质量较低时尝试重建逐字时间轴。它不依赖上游的 `TransLyric_Server`。
+插件优先使用 Apple Music 官方 TTML 中的中文译文，并在没有官方译文时直接请求网易云音乐和
+QQ 音乐补充中文译文；歌词质量较低时会并发查找可用的逐字时间轴。它不依赖上游的
+`TransLyric_Server`。
 
 ## 功能
 
 - 从网易云音乐、QQ 音乐获取歌词与译文，支持自动、网易云、QQ 三种来源策略。
+- 解析 Apple Music 官方 TTML 中文译文，按 `am:key` 注入并保留原文、逐词时间和双语结构。
+- 并发查询 Apple 官方逐字歌词、网易云和 QQ，按可配置来源顺序选择首个可用结果。
+- 支持在设置页手动填写 Apple Music 开发者 Token 和 Media-User-Token；凭据仅保存在本机，
+  获取方法见 [Apple Music 网页版 Token 教程](docs/APPLE_MUSIC_WEB_TOKEN.md)。
 - 通过 iTunes 区域目录辅助识别本地化标题、罗马字标题和跨区歌曲身份。
 - 同时处理流式 TTML 与非流式歌词文本，按行匹配并注入译文。
 - 支持普通样式与 Apple Music `x-bg` 和声样式。
@@ -36,7 +42,7 @@ Tcrrry-Lyrics-Plugin、Desktop Lyrics 上游链。歌曲匹配评分的基础公
 | 最低部署版本 | iOS 14.0 |
 | 架构 | `arm64`、`arm64e` |
 | 注入目标 | Apple Music (`com.apple.Music`) |
-| 当前版本 | `0.9.2-diag33-98` |
+| 当前版本 | `0.9.3` |
 | 维护者 | GodDancing |
 
 当前构建面向 roothide，不保证在 rootless、palera1n rootful 或其他布局上直接运行。设置入口位于“设置 → TransLyric Enhanced”。
@@ -73,7 +79,7 @@ make \
   clean package
 ```
 
-产物位于 `packages/com.goddancing.translyric_0.9.2-diag33-98-*_iphoneos-arm64e.deb`。
+产物位于 `packages/com.goddancing.translyric_0.9.3-*_iphoneos-arm64e.deb`。
 
 ## 安装
 
@@ -81,6 +87,8 @@ make \
 2. 执行 respring 或重启用户空间。
 3. 彻底结束 Music 进程后重新打开。`%ctor` 只在 Music 启动时执行。
 4. 进入“设置 → TransLyric Enhanced”，打开总开关并按需选择翻译来源。
+5. 如需 Apple 官方译文，按 [Apple Music 网页版 Token 教程](docs/APPLE_MUSIC_WEB_TOKEN.md)
+   获取并填入开发者 Token、Media-User-Token 和账号地区。
 
 首次安装默认关闭。
 
@@ -96,6 +104,7 @@ make \
 6. 和声样式开启后，原文和译文仍可区分且布局正常。
 7. 设置页能显示缓存大小、复制路径并清除缓存。
 8. “复制当前播放诊断”能取得最新日志。
+9. 配置 Apple 凭据后，官方双语 TTML 保留原文、逐词时间和中文译文。
 
 ## 已知限制
 
@@ -103,6 +112,7 @@ make \
 - 本地化标题、翻唱、现场版和同名歌曲仍可能匹配错误。
 - 后续歌曲预加载尚未实现。iOS 16.5 的私有播放队列接口存在闪退风险。
 - Apple Music 渲染器会忽略部分 TTML 字号和颜色设置，和声样式是当前可用的视觉区分方案。
+- Apple 官方译文需要有效的开发者 Token 和 Media-User-Token；Token 过期后需在设置页重新填写。
 - 目前只在 iOS 16.5 真机做过完整验证，其他系统版本需要单独测试。
 
 ## 文档
@@ -110,6 +120,7 @@ make \
 - [开发环境检查](setup.sh)
 - [贡献指南](CONTRIBUTING.md)
 - [维护者技术指南](CLAUDE.md)
+- [Apple Music 网页版 Token 获取教程](docs/APPLE_MUSIC_WEB_TOKEN.md)
 - [上游关系与来源边界](docs/UPSTREAM_LINEAGE.md)
 - [架构与歌词处理链路](docs/ARCHITECTURE.md)
 - [模块说明](docs/MODULES.md)
