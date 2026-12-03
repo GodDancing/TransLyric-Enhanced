@@ -71,6 +71,15 @@ TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple
 5. `TLTTML` 读取最终 TTML 的行时间和语言，注入普通译文或 `x-bg` 和声。
 6. 任一步失败时调用原始 `setTTML:`，保留 Apple 原歌词。
 
+### 后台队列 TTML 与翻译预加载
+
+`Tweak.xm` 在后台监控 `AVQueuePlayer` 与 `MPAVItem` 的绑定关系，仅读取音乐播放器的 `items[0]`（当前曲目）和 `items[1]`（下一首），并按以下路径静默预热缓存：
+
+1. 直接从 `MPAVItem` 及其模型对象提取独立元数据（歌名、歌手、专辑、时长与 `adamID`），不读取全局 Now Playing，防止与当前正在播放曲目串台。
+2. 对带有效 `adamID` 的曲目，通过 `MediaPlayer.framework` 的 `MPStoreLyricsRequestOperation` 在后台队列直接取回原生 TTML（绕开 `MPModelLyrics -setTTML:`），并校验时间戳与歌曲时长一致。
+3. 预加载阶段将原版 TTML 注册到 `TLTranslator` 的参考歌词，触发译文后台预拉取，并在需要时调用 `TLTTMLBuilder +prefetchReplacementForTTML:...` 仅写入构建缓存，不修改正在播放曲目的诊断状态。
+4. 对无 `adamID` 的本地导入曲目，直接以曲目元数据触发 `TLTranslator` 预取。
+
 ### 非流式歌词
 
 部分歌曲使用 `MusicCoreUI.Lyrics` 和 `MusicTextContentView`，没有可直接改写的 TTML。插件在文本测量与渲染阶段按行查找译文，并处理 Apple Music 将多句歌词合并成一个 label 的情况。
@@ -100,6 +109,7 @@ TTML 重建的 `auto` 策略按 Apple 歌词质量决定 provider 顺序：Apple
 
 - 主线程：Music hook、视图状态、布局交接。
 - 翻译队列：搜索、网络请求、解析、对齐和缓存读写。
+- 队列预加载与 TTML 拉取队列：防抖检查 `AVQueuePlayer` 前两项，并限制 `MPStoreLyricsRequestOperation` 并发数为 2。
 - provider 竞速队列：Apple、网易云和 QQ 并行请求，由 `TLLyricsRace` 汇总首个可用结果。
 - 专辑解析队列：iTunes 区域目录查询。
 - 日志队列：串行写入 `preload.log`。

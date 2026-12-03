@@ -61,6 +61,9 @@ NS_ASSUME_NONNULL_BEGIN
                                 title:(nullable NSString *)title
                              duration:(double)duration;
 
+/// Evicts all in-memory translation, reference TTML, and diagnostic caches.
++ (void)clearMemoryCache;
+
 /// Read-only status used by the in-app diagnostics page. The returned
 /// dictionary contains `cached`, `source`, and `state` (`ready`, `cached`,
 /// `pending`, or `missing`). `cached` means the translation exists but its

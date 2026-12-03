@@ -3,7 +3,7 @@
 #import <roothide.h>
 
 NSString * const TLPrefDomain = @"com.goddancing.translyricpref";
-NSString * const TLModuleVersion = @"0.9.3";
+NSString * const TLModuleVersion = @"1.0.0";
 
 NSString *TLModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];
@@ -18,12 +18,14 @@ NSString * const TLKeyInjectionStrategy = @"InjectionStrategy";
 NSString * const TLKeyTranslationStyle = @"TranslationStyle";
 NSString * const TLKeyTranslationType = @"TranslationType";
 NSString * const TLKeyBackgroundStyle = @"BackgroundStyle";
+NSString * const TLKeyLineTranslationStyle = @"LineTranslationStyle";
 NSString * const TLKeyNativeInjection = @"NativeInjection";
 NSString * const TLKeyNativeMode = @"NativeMode";
 NSString * const TLKeyViewLayerTranslation = @"ViewLayerTranslation";
 NSString * const TLKeyTranslationSource = @"TranslationSource";
 NSString * const TLKeyTTMLSource = @"TTMLSource";
 NSString * const TLKeyPreloadUpcoming = @"PreloadUpcoming";
+NSString * const TLKeyPrefetchNextTrackLyrics = @"PrefetchNextTrackLyrics";
 NSString * const TLKeyReplaceLowQualityLyrics = @"ReplaceLowQualityLyrics";
 
 NSString * const TLModeObserve = @"observe";
@@ -40,6 +42,10 @@ NSString * const TLStyleSmall = @"small";
 NSString * const TLStyleGray = @"gray";
 NSString * const TLStyleBackground = @"bg";
 
+NSString * const TLLineStyleOff = @"off";
+NSString * const TLLineStyleWordBGLine = @"word-bg-line";
+NSString * const TLLineStyleWordBG = @"word-bg";
+
 NSString * const TLTypeSubtitle = @"subtitle";
 NSString * const TLTypeReplacement = @"replacement";
 NSString * const TLTypeNone = @"none";
@@ -55,6 +61,7 @@ NSString * const TLClearNotification = @"com.goddancing.translyric.clear";
 NSString * const TLMatchDiagnosticsNotification = @"com.goddancing.translyric.match-diagnostics";
 NSString * const TLTranslationCacheClearNotification = @"com.goddancing.translyric.cache.clear";
 NSString * const TLTranslationCacheClearDoneNotification = @"com.goddancing.translyric.cache.clear.done";
+NSString * const TLTrackCacheUpdatedNotification = @"com.goddancing.translyric.cache.updated";
 
 NSArray<NSString *> *TLLogCandidatePaths(void) {
     static NSArray<NSString *> *paths;
@@ -139,6 +146,44 @@ BOOL TLPreferenceBool(NSString *key, BOOL fallback) {
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
 }
 
+static BOOL TLLoggingCachedValue = NO;
+static NSTimeInterval TLLoggingCachedAt = 0;
+static NSLock *TLLoggingCacheLock = nil;
+
+static NSLock *TLLoggingLock(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        TLLoggingCacheLock = [[NSLock alloc] init];
+    });
+    return TLLoggingCacheLock;
+}
+
+void TLInvalidateLoggingEnabledCache(void) {
+    NSLock *lock = TLLoggingLock();
+    [lock lock];
+    TLLoggingCachedAt = 0;
+    [lock unlock];
+}
+
+BOOL TLLoggingEnabled(void) {
+    NSLock *lock = TLLoggingLock();
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    [lock lock];
+    if (TLLoggingCachedAt > 0 && now - TLLoggingCachedAt < 2.0) {
+        BOOL cached = TLLoggingCachedValue;
+        [lock unlock];
+        return cached;
+    }
+    [lock unlock];
+
+    BOOL enabled = TLPreferenceBool(TLKeyDebugLogging, NO);
+    [lock lock];
+    TLLoggingCachedValue = enabled;
+    TLLoggingCachedAt = now;
+    [lock unlock];
+    return enabled;
+}
+
 // MARK: - Persistent preload log
 
 static dispatch_queue_t TLPreloadLogQueue;
@@ -166,7 +211,7 @@ NSString *TLPreloadLogPath(void) {
 }
 
 void TLAppendPreloadLog(NSString *message) {
-    if (message.length == 0) {
+    if (message.length == 0 || !TLLoggingEnabled()) {
         return;
     }
     static dispatch_once_t onceToken;
@@ -200,11 +245,12 @@ void TLAppendPreloadLog(NSString *message) {
 
         NSDictionary *attributes = [manager attributesOfItemAtPath:path error:NULL];
         unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
-        if (size > 1024ULL * 1024ULL) {
+        if (size > 4ULL * 1024ULL * 1024ULL) {
             NSData *all = [NSData dataWithContentsOfFile:path];
-            if (all.length > 512ULL * 1024ULL) {
+            if (all.length > 2ULL * 1024ULL * 1024ULL) {
                 NSData *tail = [all subdataWithRange:
-                    NSMakeRange(all.length - 512ULL * 1024ULL, 512ULL * 1024ULL)];
+                    NSMakeRange(all.length - 2ULL * 1024ULL * 1024ULL,
+                                2ULL * 1024ULL * 1024ULL)];
                 [tail writeToFile:path atomically:YES];
             }
         }
@@ -212,7 +258,7 @@ void TLAppendPreloadLog(NSString *message) {
 }
 
 void TLMatchTrace(NSString *format, ...) {
-    if (format.length == 0) {
+    if (format.length == 0 || !TLLoggingEnabled()) {
         return;
     }
     va_list args;

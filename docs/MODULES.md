@@ -102,15 +102,21 @@ Apple TTML 生成是本地 Objective-C 独立实现，不是源码移植。
 
 来源关系：本地独立实现，针对 iOS 原生歌词动画问题。
 
+## `Shared/TLSongCacheManager`
+
+扫描并按歌曲去重聚合译文、匹配记录与重建 TTML 缓存，管理单曲独立的翻译来源覆盖列表，并通过 Darwin 通知触发 Music 内存缓存清理。
+
+来源关系：本地独立实现。
+
 ## `Shared/TLLogStore`
 
-线程安全的内存环形日志。设置面板请求时生成快照，并通过文件和 Music 偏好两个通道传递。
+线程安全的内存环形日志。受 `DebugLogging` 总开关控制，设置面板请求时生成快照。
 
 来源关系：本地独立实现。
 
 ## `TransLyricPref`
 
-PreferenceLoader 设置面板。源码目录沿用上游名称，构建产物为 `TransLyricEnhancedPref.bundle`。提供开关、provider 来源顺序、Apple 凭据、和声样式、缓存管理和诊断复制功能。
+PreferenceLoader 设置面板。源码目录沿用上游名称，构建产物为 `TransLyricEnhancedPref.bundle`。提供总开关、provider 来源顺序、Apple 凭据、和声样式、按歌曲管理/搜索缓存与单曲翻译来源设置、日志开关及匹配信息/预加载日志工具。
 
 来源关系：目录名来自 `j1ans/TransLyric`；当前 bundle 身份、设置项、缓存和诊断实现为本地扩展。
 

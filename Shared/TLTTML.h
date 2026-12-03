@@ -14,6 +14,8 @@ typedef NS_ENUM(NSInteger, TLTranslationStyle) {
     TLTranslationStyleSmall,
     TLTranslationStyleGray,
     TLTranslationStyleBackground,
+    TLTranslationStyleLineWordBGLine,
+    TLTranslationStyleLineWordBG,
 };
 
 typedef NS_ENUM(NSInteger, TLTranslationType) {
@@ -34,6 +36,9 @@ typedef NS_ENUM(NSInteger, TLTranslationType) {
 
 /// Reads the root xml:lang attribute. Returns nil when the TTML cannot be parsed.
 + (nullable NSString *)languageFromTTML:(NSString *)ttml;
+
+/// YES when root timing is "Word" and at least one non-x-bg `<span>` has `begin`.
++ (BOOL)isWordTimedTTML:(NSString *)ttml;
 
 /// Rewrites the TTML by injecting `placeholder` according to `strategy`.
 /// Returns nil when parsing or serialization fails.

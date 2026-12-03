@@ -247,7 +247,7 @@ static NSDictionary *TLIdentityLookupAppleMusicID(NSString *appleMusicID,
         return nil;
     }
 
-    NSArray<NSString *> *storefronts = @[@"jp", @"us", @"kr"];
+    NSArray<NSString *> *storefronts = @[@"jp", @"cn", @"us", @"kr"];
     NSTimeInterval perStorefront = MAX(0.2, timeout / storefronts.count);
     for (NSString *storefront in storefronts) {
         NSString *urlString = [NSString stringWithFormat:

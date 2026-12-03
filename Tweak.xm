@@ -1,7 +1,9 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <AVFoundation/AVFoundation.h>
 #import <AVFoundation/AVPlayer.h>
+#import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -26,6 +28,7 @@
 #import "Shared/TLReservePolicy.h"
 #import "Shared/TLAppleLyricsSession.h"
 #import "Shared/TLAppleMusicIdentity.h"
+#import "Shared/TLSongCacheManager.h"
 
 @interface TLNativeAnimationInspector : NSObject
 + (NSArray<NSObject *> *)currentAnimatorsForController:(NSObject *)controller;
@@ -101,12 +104,14 @@ static void TLLoadMediaRemote(void) {
 @property (nonatomic, assign) BOOL viewLayerTranslation;
 @property (nonatomic, assign) BOOL backgroundStyle;
 @property (nonatomic, assign) BOOL replaceLowQualityLyrics;
+@property (nonatomic, assign) BOOL prefetchNextTrackLyrics;
 @property (nonatomic, copy) NSString *nativeMode;
 @property (nonatomic, copy) NSString *mode;
 @property (nonatomic, copy) NSString *strategy;
 @property (nonatomic, copy) NSString *translationStyle;
 @property (nonatomic, copy) NSString *translationType;
 @property (nonatomic, copy) NSString *ttmlSource;
+@property (nonatomic, copy) NSString *lineTranslationStyle;
 + (instancetype)current;
 @end
 
@@ -128,7 +133,7 @@ static void TLLoadMediaRemote(void) {
     settings.enabled = value ? [value boolValue] : NO;
 
     value = prefs[TLKeyDebugLogging];
-    settings.debugLogging = value ? [value boolValue] : YES;
+    settings.debugLogging = value ? [value boolValue] : NO;
 
     value = prefs[TLKeySkipChinese];
     settings.skipChinese = value ? [value boolValue] : YES;
@@ -148,10 +153,18 @@ static void TLLoadMediaRemote(void) {
     value = prefs[TLKeyReplaceLowQualityLyrics];
     settings.replaceLowQualityLyrics = value ? [value boolValue] : YES;
 
+    value = prefs[TLKeyPrefetchNextTrackLyrics];
+    settings.prefetchNextTrackLyrics = value ? [value boolValue] : YES;
+
     id ttmlSourceValue = prefs[TLKeyTTMLSource];
     NSString *ttmlSource = [ttmlSourceValue isKindOfClass:NSString.class] ? ttmlSourceValue : @"auto";
     settings.ttmlSource = [@[@"auto", @"apple", @"netease", @"qq"] containsObject:ttmlSource]
         ? ttmlSource : @"auto";
+
+    id lineStyleValue = prefs[TLKeyLineTranslationStyle];
+    NSString *lineStyle = [lineStyleValue isKindOfClass:NSString.class] ? lineStyleValue : TLLineStyleWordBGLine;
+    settings.lineTranslationStyle = [@[TLLineStyleOff, TLLineStyleWordBGLine, TLLineStyleWordBG] containsObject:lineStyle]
+        ? lineStyle : TLLineStyleWordBGLine;
 
     NSString *nativeMode = prefs[TLKeyNativeMode];
     settings.nativeMode = nativeMode.length > 0 ? nativeMode : TLNativeModeBackground;
@@ -194,6 +207,12 @@ static BOOL TLDebugLoggingCached(void);
 static void TLLogLyricsModel(id lyrics, NSString *source);
 static void TLPreloadUpcomingFromResponse(id response);
 static NSString *TLClipString(NSString *string, NSUInteger limit);
+static id TLReadObjectIvar(id object, const char *name);
+static id TLSafeValueForKey(id object, NSString *key);
+static void TLRegisterQueuePlayer(AVQueuePlayer *player);
+static void TLScheduleQueuePrefetchCheck(NSString *trigger);
+static void TLResetQueuePrefetchCache(void);
+static void TLInstallQueuePrefetchHooks(void);
 
 static unsigned long TLDiagSeq = 0;
 static const BOOL TLDiagMinimal = YES;
@@ -262,8 +281,12 @@ static void TLDiag(NSString *format, ...) {
                        seq, CACurrentMediaTime(), message];
     [[TLLogStore shared] appendEvent:entry body:nil];
     if ([message containsString:@"preload."] ||
-        [message containsString:@"queue-range"] ||
-        [message containsString:@"firstplay.sync"]) {
+        [message containsString:@"prefetch."] ||
+        [message containsString:@"diag."] ||
+        [message containsString:@"firstplay."] ||
+        [message containsString:@"parser."] ||
+        [message containsString:@"setTTML."] ||
+        [message containsString:@"queue-range"]) {
         TLAppendPreloadLog(message);
     }
 }
@@ -427,6 +450,9 @@ static void TLPrimeNowPlayingIdentity(NSString *appleMusicID, NSString *album,
     [TLMetadataLock unlock];
 }
 
+static double TLDurationFromTrackedPlayer(NSString *artist, NSString *title,
+                                          NSString *appleMusicID);
+
 /// Artist / title / duration for the current song. MPNowPlayingInfoCenter is
 /// cheap and always on the main thread; MediaRemote is only used as a
 /// fallback off the main thread. The result is cached briefly because the
@@ -488,13 +514,21 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     if (![duration isKindOfClass:[NSNumber class]]) {
         duration = @0;
     }
-    if (appleMusicID.length == 0 || ![album isKindOfClass:NSString.class] || !album.length) {
+    if (appleMusicID.length == 0 || ![album isKindOfClass:NSString.class] ||
+        !album.length || [duration doubleValue] <= 0) {
         NSDictionary *centerInfo = TLNowPlayingFromInfoCenter();
         if (TLMetadataStringMatches(centerInfo[MPMediaItemPropertyTitle], title) &&
             TLMetadataStringMatches(centerInfo[MPMediaItemPropertyArtist], artist)) {
             appleMusicID = TLAppleMusicIDFromNowPlayingInfo(centerInfo) ?: appleMusicID;
             if (![album isKindOfClass:NSString.class] || !album.length) {
                 album = centerInfo[MPMediaItemPropertyAlbumTitle];
+            }
+            if ([duration doubleValue] <= 0) {
+                NSNumber *centerDuration = centerInfo[MPMediaItemPropertyPlaybackDuration];
+                if ([centerDuration isKindOfClass:[NSNumber class]] &&
+                    centerDuration.doubleValue > 0) {
+                    duration = centerDuration;
+                }
             }
         }
     }
@@ -505,6 +539,12 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
         [snapshotDuration isKindOfClass:[NSNumber class]] &&
         snapshotDuration.doubleValue > 0) {
         duration = snapshotDuration;
+    }
+    if ([duration doubleValue] <= 0) {
+        double playerDuration = TLDurationFromTrackedPlayer(artist, title, appleMusicID);
+        if (playerDuration > 0) {
+            duration = @(playerDuration);
+        }
     }
 
     NSMutableDictionary *result = [@{
@@ -620,6 +660,433 @@ static void TLLogBackgroundVocals(NSString *ttml) {
            summary.length > 0 ? summary : @"(no x-bg)");
 }
 
+// MARK: - Style capture diagnostics (read-only)
+
+static NSLock *TLStyleCaptureLock(void) {
+    static NSLock *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [[NSLock alloc] init];
+    });
+    return lock;
+}
+
+static BOOL TLStyleCaptureLyricsActive = NO;
+static unsigned long TLStyleCaptureFramesetterCount = 0;
+static unsigned long TLStyleCaptureLabelCount = 0;
+static unsigned long TLStyleCaptureLineViewCount = 0;
+
+static NSMutableSet<NSString *> *TLStyleCaptureTTMLKeys(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static NSMutableSet<NSString *> *TLStyleCaptureTTMLPayloads(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static NSMutableSet<NSString *> *TLStyleCaptureFramesetterKeys(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static NSMutableSet<NSString *> *TLStyleCaptureLabelKeys(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static NSMutableSet<NSValue *> *TLStyleCaptureLineViewPtrs(void) {
+    static NSMutableSet<NSValue *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static NSMutableSet<NSString *> *TLStyleCaptureDumpedClasses(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static void TLResetStyleCaptureForNewSong(void) {
+    NSLock *lock = TLStyleCaptureLock();
+    [lock lock];
+    TLStyleCaptureLyricsActive = YES;
+    TLStyleCaptureFramesetterCount = 0;
+    TLStyleCaptureLabelCount = 0;
+    TLStyleCaptureLineViewCount = 0;
+    [TLStyleCaptureFramesetterKeys() removeAllObjects];
+    [TLStyleCaptureLabelKeys() removeAllObjects];
+    [TLStyleCaptureLineViewPtrs() removeAllObjects];
+    [lock unlock];
+}
+
+static NSString *TLEscapeSingleLineForDiag(NSString *input, NSUInteger maxLen) {
+    if (!input) {
+        return @"";
+    }
+    NSString *clipped = TLClipString(input, maxLen);
+    clipped = [clipped stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    return [clipped stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+}
+
+static NSString *TLFormatColorForDiag(id colorObj) {
+    if (!colorObj) {
+        return @"-";
+    }
+    UIColor *color = nil;
+    if ([colorObj isKindOfClass:[UIColor class]]) {
+        color = (UIColor *)colorObj;
+    } else if (CFGetTypeID((__bridge CFTypeRef)colorObj) == CGColorGetTypeID()) {
+        color = [UIColor colorWithCGColor:(__bridge CGColorRef)colorObj];
+    }
+    if (color) {
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+            return [NSString stringWithFormat:@"rgba(%.2f,%.2f,%.2f,%.2f)", r, g, b, a];
+        }
+        CGFloat w = 0;
+        if ([color getWhite:&w alpha:&a]) {
+            return [NSString stringWithFormat:@"rgba(%.2f,%.2f,%.2f,%.2f)", w, w, w, a];
+        }
+    }
+    return TLEscapeSingleLineForDiag([colorObj description], 48);
+}
+
+static NSString *TLFormatFontForDiag(id fontObj) {
+    if (!fontObj) {
+        return @"-";
+    }
+    if ([fontObj respondsToSelector:@selector(fontName)] &&
+        [fontObj respondsToSelector:@selector(pointSize)]) {
+        @try {
+            NSString *name = [fontObj fontName];
+            CGFloat size = [fontObj pointSize];
+            return [NSString stringWithFormat:@"%@@%.1f", name ?: @"?", size];
+        } @catch (__unused NSException *exception) {
+        }
+    }
+    return TLEscapeSingleLineForDiag([fontObj description], 48);
+}
+
+static NSString *TLFormatAttributedRunsForDiag(NSAttributedString *attr, NSUInteger maxRuns) {
+    if (![attr isKindOfClass:[NSAttributedString class]] || attr.length == 0) {
+        return @"";
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    __block NSUInteger count = 0;
+    __block BOOL truncated = NO;
+    [attr enumerateAttributesInRange:NSMakeRange(0, attr.length)
+                             options:0
+                          usingBlock:^(NSDictionary<NSAttributedStringKey, id> *attrs,
+                                       NSRange range,
+                                       BOOL *stop) {
+        if (count >= maxRuns) {
+            truncated = YES;
+            *stop = YES;
+            return;
+        }
+        count++;
+        NSMutableArray<NSString *> *kv = [NSMutableArray array];
+        id fontObj = attrs[NSFontAttributeName] ?: attrs[@"CTFont"];
+        if (fontObj) {
+            [kv addObject:[NSString stringWithFormat:@"font=%@", TLFormatFontForDiag(fontObj)]];
+        }
+        id colorObj = attrs[NSForegroundColorAttributeName] ?: attrs[@"CTForegroundColor"];
+        if (colorObj) {
+            [kv addObject:[NSString stringWithFormat:@"color=%@", TLFormatColorForDiag(colorObj)]];
+        }
+        id paraObj = attrs[NSParagraphStyleAttributeName];
+        if ([paraObj isKindOfClass:[NSParagraphStyle class]]) {
+            NSParagraphStyle *ps = (NSParagraphStyle *)paraObj;
+            [kv addObject:[NSString stringWithFormat:@"align=%ld lineSpacing=%.1f",
+                           (long)ps.alignment, ps.lineSpacing]];
+        }
+        NSMutableArray<NSString *> *others = [NSMutableArray array];
+        for (id key in attrs) {
+            NSString *keyStr = [key description];
+            if ([keyStr isEqualToString:NSFontAttributeName] ||
+                [keyStr isEqualToString:@"CTFont"] ||
+                [keyStr isEqualToString:NSForegroundColorAttributeName] ||
+                [keyStr isEqualToString:@"CTForegroundColor"] ||
+                [keyStr isEqualToString:NSParagraphStyleAttributeName]) {
+                continue;
+            }
+            NSString *valStr = TLEscapeSingleLineForDiag([attrs[key] description], 40);
+            [others addObject:[NSString stringWithFormat:@"%@=%@", keyStr, valStr]];
+        }
+        if (others.count > 0) {
+            [kv addObject:[NSString stringWithFormat:@"other=[%@]",
+                           [others componentsJoinedByString:@","]]];
+        }
+        NSString *sub = TLEscapeSingleLineForDiag([attr.string substringWithRange:range], 40);
+        [parts addObject:[NSString stringWithFormat:@"(%lu,%lu %@ «%@»)",
+                          (unsigned long)range.location,
+                          (unsigned long)range.length,
+                          kv.count > 0 ? [kv componentsJoinedByString:@" "] : @"no-attrs",
+                          sub]];
+    }];
+    if (truncated) {
+        [parts addObject:@"..."];
+    }
+    return [parts componentsJoinedByString:@" "];
+}
+
+static void TLLogClassIvarsOnce(Class cls) {
+    if (!cls || !TLDebugLoggingCached()) {
+        return;
+    }
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) {
+        return;
+    }
+    NSLock *lock = TLStyleCaptureLock();
+    [lock lock];
+    NSMutableSet<NSString *> *dumped = TLStyleCaptureDumpedClasses();
+    BOOL already = [dumped containsObject:className];
+    if (!already) {
+        [dumped addObject:className];
+    }
+    [lock unlock];
+    if (already) {
+        return;
+    }
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    Class cursor = cls;
+    int depth = 0;
+    while (cursor && cursor != [NSObject class] && cursor != [UIView class] && depth < 4) {
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(cursor, &ivarCount);
+        for (unsigned int i = 0; i < ivarCount; i++) {
+            const char *name = ivar_getName(ivars[i]);
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            NSString *prefix = depth == 0 ? @"" :
+                [NSString stringWithFormat:@"%@.", NSStringFromClass(cursor)];
+            [items addObject:[NSString stringWithFormat:@"%@%s:%s",
+                              prefix, name ?: "?", type ?: "?"]];
+        }
+        if (ivars) {
+            free(ivars);
+        }
+        cursor = class_getSuperclass(cursor);
+        depth++;
+    }
+    NSString *joined = [items componentsJoinedByString:@", "];
+    TLDiag(@"diag.style.ivars class=%@ count=%lu ivars=[%@]",
+           className, (unsigned long)items.count, TLClipString(joined, 1600));
+}
+
+static void TLLogRawTTMLForStyleCapture(NSString *stage, NSString *ttml) {
+    if (!TLDebugLoggingCached() || ttml.length == 0) {
+        return;
+    }
+    unsigned long hashVal = (unsigned long)ttml.hash;
+    unsigned long byteCount = (unsigned long)[ttml lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSString *payloadKey = [NSString stringWithFormat:@"%lu:%lu", hashVal, (unsigned long)ttml.length];
+    NSString *stageKey = [NSString stringWithFormat:@"%@:%@", stage ?: @"?", payloadKey];
+
+    NSLock *lock = TLStyleCaptureLock();
+    [lock lock];
+    NSMutableSet<NSString *> *stageKeys = TLStyleCaptureTTMLKeys();
+    NSMutableSet<NSString *> *payloads = TLStyleCaptureTTMLPayloads();
+    if ([stageKeys containsObject:stageKey] || stageKeys.count >= 32) {
+        [lock unlock];
+        return;
+    }
+    [stageKeys addObject:stageKey];
+    BOOL samePayload = ![stage isEqualToString:@"setTTML-raw"] && [payloads containsObject:payloadKey];
+    [payloads addObject:payloadKey];
+    [lock unlock];
+
+    if (samePayload) {
+        TLDiag(@"diag.style.ttml.same stage=%@ bytes=%lu hash=%lu",
+               stage ?: @"?", byteCount, hashVal);
+        return;
+    }
+
+    NSString *normalized = [ttml stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+
+    static const NSUInteger kMaxDumpChars = 65536;
+    static const NSUInteger kChunkChars = 1800;
+    BOOL truncated = normalized.length > kMaxDumpChars;
+    NSString *toDump = truncated ? TLClipString(normalized, kMaxDumpChars) : normalized;
+    NSUInteger totalLen = toDump.length;
+    NSUInteger totalChunks = (totalLen + kChunkChars - 1) / kChunkChars;
+    if (totalChunks == 0) {
+        totalChunks = 1;
+    }
+
+    NSMutableArray<NSString *> *chunks = [NSMutableArray arrayWithCapacity:totalChunks];
+    NSUInteger pos = 0;
+    while (pos < totalLen) {
+        NSUInteger len = MIN(kChunkChars, totalLen - pos);
+        if (pos + len < totalLen) {
+            unichar c = [toDump characterAtIndex:pos + len - 1];
+            if (c >= 0xD800 && c <= 0xDBFF && len > 1) {
+                len--;
+            }
+        }
+        [chunks addObject:[toDump substringWithRange:NSMakeRange(pos, len)]];
+        pos += len;
+    }
+
+    TLDiag(@"diag.style.ttml.begin stage=%@ bytes=%lu hash=%lu chunks=%lu",
+           stage ?: @"?", byteCount, hashVal, (unsigned long)chunks.count);
+    for (NSUInteger i = 0; i < chunks.count; i++) {
+        TLDiag(@"diag.style.ttml.chunk stage=%@ hash=%lu idx=%lu/%lu data=%@",
+               stage ?: @"?", hashVal, (unsigned long)(i + 1),
+               (unsigned long)chunks.count, chunks[i]);
+    }
+    TLDiag(@"diag.style.ttml.end stage=%@ hash=%lu chunks=%lu truncated=%d",
+           stage ?: @"?", hashVal, (unsigned long)chunks.count, truncated ? 1 : 0);
+}
+
+static NSString *TLFormatModelValueForDiag(id value) {
+    if (!value) {
+        return @"";
+    }
+    if ([value isKindOfClass:[NSAttributedString class]]) {
+        return TLFormatAttributedRunsForDiag((NSAttributedString *)value, 6);
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        return TLEscapeSingleLineForDiag((NSString *)value, 60);
+    }
+    return TLEscapeSingleLineForDiag([value description], 60);
+}
+
+static void TLLogParsedLyricsModelForStyleCapture(id songInfo, NSArray *lines) {
+    if (!TLDebugLoggingCached()) {
+        return;
+    }
+    if (songInfo) {
+        TLLogClassIvarsOnce([songInfo class]);
+    }
+    if (lines.count > 0) {
+        TLLogClassIvarsOnce([lines.firstObject class]);
+    }
+
+    id typeVal = TLSafeValueForKey(songInfo, @"type");
+    id langVal = TLSafeValueForKey(songInfo, @"language");
+    id lyricDur = TLSafeValueForKey(songInfo, @"lyricDuration");
+    id songDur = TLSafeValueForKey(songInfo, @"songDuration");
+    id leadSilence = TLSafeValueForKey(songInfo, @"leadingSilence");
+    id availTrans = TLSafeValueForKey(songInfo, @"availableTranslations");
+    id sections = TLSafeValueForKey(songInfo, @"lyricsSections");
+    id agents = TLSafeValueForKey(songInfo, @"agents");
+
+    NSMutableArray<NSString *> *agentDescs = [NSMutableArray array];
+    if ([agents isKindOfClass:[NSArray class]]) {
+        for (id ag in (NSArray *)agents) {
+            id agId = TLSafeValueForKey(ag, @"identifier");
+            id agName = TLSafeValueForKey(ag, @"name");
+            id agType = TLSafeValueForKey(ag, @"type");
+            [agentDescs addObject:[NSString stringWithFormat:@"{id=%@ name=%@ type=%@}",
+                                   agId ?: @"?", agName ?: @"?", agType ?: @"?"]];
+        }
+    }
+
+    TLDiag(@"diag.style.model cls=%@ type=%@ lang=%@ lyricDur=%.2f songDur=%.2f lead=%.2f lines=%lu sections=%lu trans=%@ agents=[%@]",
+           songInfo ? NSStringFromClass([songInfo class]) : @"-",
+           typeVal ?: @"?",
+           langVal ?: @"?",
+           [lyricDur respondsToSelector:@selector(doubleValue)] ? [lyricDur doubleValue] : -1.0,
+           [songDur respondsToSelector:@selector(doubleValue)] ? [songDur doubleValue] : -1.0,
+           [leadSilence respondsToSelector:@selector(doubleValue)] ? [leadSilence doubleValue] : -1.0,
+           (unsigned long)lines.count,
+           [sections isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)sections count] : 0UL,
+           [availTrans isKindOfClass:[NSArray class]] ? [(NSArray *)availTrans componentsJoinedByString:@","] : @"-",
+           [agentDescs componentsJoinedByString:@" "]);
+
+    NSUInteger logged = 0;
+    NSString *baselineAgent = nil;
+    NSUInteger baselineWordMode = NSUIntegerMax;
+    for (NSUInteger i = 0; i < lines.count && logged < 25; i++) {
+        id line = lines[i];
+        id key = TLSafeValueForKey(line, @"translationKey");
+        id start = TLSafeValueForKey(line, @"startTime");
+        id end = TLSafeValueForKey(line, @"endTime");
+        id agent = TLSafeValueForKey(line, @"agent");
+        id agentId = agent ? (TLSafeValueForKey(agent, @"identifier") ?: [agent description]) : @"-";
+        NSString *agentStr = [agentId description] ?: @"-";
+        if (i == 0) {
+            baselineAgent = agentStr;
+        }
+        id hasBg = TLSafeValueForKey(line, @"hasBackgroundVocal");
+        BOOL bgFlag = [hasBg respondsToSelector:@selector(boolValue)] ? [hasBg boolValue] : NO;
+        id bgVocals = TLSafeValueForKey(line, @"backgroundVocals");
+        id isBreak = TLSafeValueForKey(line, @"isInstrumentalBreak");
+        BOOL breakFlag = [isBreak respondsToSelector:@selector(boolValue)] ? [isBreak boolValue] : NO;
+        id words = TLSafeValueForKey(line, @"words");
+        NSUInteger wordsCount = [words isKindOfClass:[NSArray class]] ? [(NSArray *)words count] : 0;
+        NSUInteger wordMode = wordsCount > 0 ? 1 : 0;
+        if (i == 0) {
+            baselineWordMode = wordMode;
+        }
+
+        id primary = TLSafeValueForKey(line, @"primaryVocalText");
+        id lyricsText = TLSafeValueForKey(line, @"lyricsText");
+        NSString *primaryFmt = TLFormatModelValueForDiag(primary);
+        NSString *lyricsFmt = TLFormatModelValueForDiag(lyricsText);
+        if ([lyricsFmt isEqualToString:primaryFmt]) {
+            lyricsFmt = @"=primary";
+        }
+        NSString *bgFmt = @"";
+        if (bgVocals) {
+            id bgText = TLSafeValueForKey(bgVocals, @"lyricsText") ?: bgVocals;
+            bgFmt = TLFormatModelValueForDiag(bgText);
+        }
+
+        BOOL interesting = (i < 12) ||
+                           bgFlag ||
+                           (bgVocals != nil) ||
+                           breakFlag ||
+                           ![agentStr isEqualToString:baselineAgent ?: @"-"] ||
+                           (wordMode != baselineWordMode) ||
+                           [primary isKindOfClass:[NSAttributedString class]] ||
+                           [lyricsText isKindOfClass:[NSAttributedString class]];
+        if (!interesting) {
+            continue;
+        }
+        logged++;
+        TLDiag(@"diag.style.line idx=%lu cls=%@ key=%@ t=%.2f-%.2f agent=%@ bg=%d words=%lu break=%d primary=[%@] lyrics=[%@] bgText=[%@]",
+               (unsigned long)i,
+               NSStringFromClass([line class]),
+               key ?: @"?",
+               [start respondsToSelector:@selector(doubleValue)] ? [start doubleValue] : -1.0,
+               [end respondsToSelector:@selector(doubleValue)] ? [end doubleValue] : -1.0,
+               agentStr,
+               bgFlag ? 1 : 0,
+               (unsigned long)wordsCount,
+               breakFlag ? 1 : 0,
+               primaryFmt,
+               lyricsFmt,
+               bgFmt);
+    }
+}
+
 // MARK: - Darwin notification bridge
 
 static void TLDumpCallback(CFNotificationCenterRef center,
@@ -647,6 +1114,13 @@ static void TLClearCallback(CFNotificationCenterRef center,
     NSLog(@"[TransLyricEnhanced] log buffer and snapshot files cleared");
 }
 
+static void TLEvictAllMemoryCaches(void) {
+    [TLSongCacheManager invalidateOverrideMemoryCache];
+    [TLTranslator clearMemoryCache];
+    [TLTTMLBuilder clearMemoryCache];
+    TLResetQueuePrefetchCache();
+}
+
 /// The Settings panel asks the Music process to delete the translation cache
 /// because this process owns the directory and its sandbox permissions.
 static void TLCacheClearCallback(CFNotificationCenterRef center,
@@ -655,6 +1129,7 @@ static void TLCacheClearCallback(CFNotificationCenterRef center,
                                  const void *object,
                                  CFDictionaryRef userInfo) {
     BOOL cleared = TLClearTranslationCache();
+    TLEvictAllMemoryCaches();
     NSString *directory = TLTranslationCacheDirectory();
     NSLog(@"[TransLyricEnhanced] translation cache cleared=%d path=%@", cleared, directory);
     [[TLLogStore shared] appendEvent:[NSString stringWithFormat:
@@ -662,6 +1137,15 @@ static void TLCacheClearCallback(CFNotificationCenterRef center,
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          (__bridge CFStringRef)TLTranslationCacheClearDoneNotification,
                                          NULL, NULL, YES);
+}
+
+static void TLTrackCacheUpdatedCallback(CFNotificationCenterRef center,
+                                        void *observer,
+                                        CFNotificationName name,
+                                        const void *object,
+                                        CFDictionaryRef userInfo) {
+    TLEvictAllMemoryCaches();
+    TLInvalidateLoggingEnabledCache();
 }
 
 // MARK: - Hooks
@@ -675,6 +1159,21 @@ static BOOL TLForceUnmuteCached(void) {
         lastRefresh = now;
     }
     return cached;
+}
+
+static TLTranslationStyle TLEffectiveStyleForTTML(NSString *ttml,
+                                                   TLTranslationStyle baseStyle,
+                                                   NSString *lineStyle) {
+    if ([TLTTML isWordTimedTTML:ttml]) {
+        return baseStyle;
+    }
+    if ([lineStyle isEqualToString:TLLineStyleWordBGLine]) {
+        return TLTranslationStyleLineWordBGLine;
+    }
+    if ([lineStyle isEqualToString:TLLineStyleWordBG]) {
+        return TLTranslationStyleLineWordBG;
+    }
+    return baseStyle;
 }
 
 static void TLDiagInjectionPaths(NSString *ttml) {
@@ -711,6 +1210,123 @@ static void TLDiagInjectionPaths(NSString *ttml) {
     }
 }
 
+@interface TLXMLCheckDelegate : NSObject <NSXMLParserDelegate>
+@property (nonatomic, strong) NSError *parseError;
+@property (nonatomic, assign) NSInteger errorLine;
+@property (nonatomic, assign) NSInteger errorColumn;
+@end
+
+@implementation TLXMLCheckDelegate
+- (void)parser:(NSXMLParser *)parser parseErrorOccurred:(NSError *)parseError {
+    if (!self.parseError) {
+        self.parseError = parseError;
+        self.errorLine = parser.lineNumber;
+        self.errorColumn = parser.columnNumber;
+    }
+}
+@end
+
+static BOOL TLValidateAndLogFinalTTML(NSString *ttml,
+                                      NSString *originalTTML,
+                                      NSString *pathLabel,
+                                      NSString *artist,
+                                      NSString *title,
+                                      NSString *appleID,
+                                      double duration,
+                                      NSString *wordSrc,
+                                      NSString *transSrc,
+                                      NSString *transState) {
+    if (ttml.length == 0) {
+        return NO;
+    }
+    NSUInteger ctrlCount = 0;
+    for (NSUInteger i = 0; i < ttml.length; i++) {
+        unichar c = [ttml characterAtIndex:i];
+        if ((c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) ||
+            c == 0xFFFE || c == 0xFFFF) {
+            ctrlCount++;
+        }
+    }
+    NSData *utf8 = [ttml dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL xmlOK = NO;
+    NSError *err = nil;
+    NSInteger errLine = 0;
+    NSInteger errCol = 0;
+    if (utf8.length > 0) {
+        NSXMLParser *parser = [[NSXMLParser alloc] initWithData:utf8];
+        TLXMLCheckDelegate *delegate = [[TLXMLCheckDelegate alloc] init];
+        parser.delegate = delegate;
+        xmlOK = [parser parse];
+        err = delegate.parseError;
+        errLine = delegate.errorLine;
+        errCol = delegate.errorColumn;
+    }
+    if (TLLoggingEnabled()) {
+        TLDiag(@"diag.setTTML.done path=%@ title=«%@» artist=«%@» id=%@ dur=%.1f origBytes=%lu finalBytes=%lu wordSrc=%@ transSrc=%@ transState=%@ xmlOK=%d ctrl=%lu xmlErr=%ld line=%ld col=%ld",
+               pathLabel ?: @"?",
+               TLClipString(title, 40),
+               TLClipString(artist, 40),
+               appleID ?: @"?",
+               duration,
+               (unsigned long)originalTTML.length,
+               (unsigned long)ttml.length,
+               wordSrc.length > 0 ? wordSrc : @"apple-line",
+               transSrc.length > 0 ? transSrc : @"none",
+               transState ?: @"?",
+               xmlOK,
+               (unsigned long)ctrlCount,
+               (long)(err ? err.code : 0),
+               (long)errLine,
+               (long)errCol);
+
+        if (!xmlOK || ctrlCount > 0) {
+            NSString *snippet = @"";
+            NSArray<NSString *> *lines = [ttml componentsSeparatedByString:@"\n"];
+            if (errLine > 0 && (NSUInteger)(errLine - 1) < lines.count) {
+                NSString *lineStr = lines[(NSUInteger)(errLine - 1)];
+                if (errCol > 0) {
+                    NSUInteger targetCol = (NSUInteger)MIN((NSInteger)lineStr.length, errCol);
+                    NSUInteger start = targetCol > 120 ? targetCol - 120 : 0;
+                    NSUInteger len = MIN(lineStr.length - start, (NSUInteger)240);
+                    snippet = [lineStr substringWithRange:NSMakeRange(start, len)];
+                } else {
+                    snippet = TLClipString(lineStr, 320);
+                }
+            } else {
+                snippet = TLClipString(ttml, 320);
+            }
+            snippet = [[snippet stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"]
+                       stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+            TLDiag(@"diag.xml.fail desc=%@ snippet=«%@»",
+                   err.localizedDescription ?: @"control-char",
+                   TLClipString(snippet, 320));
+        }
+    }
+    return xmlOK && ctrlCount == 0;
+}
+
+static NSString *TLCheckedDeliveryTTML(NSString *candidate,
+                                        NSString *originalTTML,
+                                        NSString *pathLabel,
+                                        NSString *artist,
+                                        NSString *title,
+                                        NSString *appleID,
+                                        double duration,
+                                        NSString *wordSrc,
+                                        NSString *transSrc,
+                                        NSString *transState) {
+    BOOL valid = TLValidateAndLogFinalTTML(candidate, originalTTML, pathLabel,
+                                           artist, title, appleID, duration,
+                                           wordSrc, transSrc, transState);
+    if (!valid && originalTTML.length > 0 && ![candidate isEqualToString:originalTTML]) {
+        TLDiag(@"diag.xml.fallback path=%@ origBytes=%lu",
+               pathLabel ?: @"?", (unsigned long)originalTTML.length);
+        [TLTTMLBuilder recordFinalTTML:originalTTML];
+        return originalTTML;
+    }
+    return candidate;
+}
+
 @interface MPModelLyrics : NSObject
 - (void)setTTML:(NSString *)ttml;
 @end
@@ -721,10 +1337,12 @@ static void TLDiagInjectionPaths(NSString *ttml) {
     TLInstallViewLayerHooks();
 
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        TLDumpWindowTree(@"after-setTTML");
-    });
+    if (TLLoggingEnabled()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            TLDumpWindowTree(@"after-setTTML");
+        });
+    }
 
     TLSettings *settings = [TLSettings current];
     if (!settings.enabled) {
@@ -737,17 +1355,20 @@ static void TLDiagInjectionPaths(NSString *ttml) {
 
     static unsigned long setTTMLCallCount = 0;
     unsigned long call = __sync_fetch_and_add(&setTTMLCallCount, 1) + 1;
-    TLDiag(@"setTTML.call n=%lu bytes=%lu lang=%@ mode=%@ strategy=%@ style=%@ hash=%lu",
+    TLDiag(@"setTTML.call n=%lu bytes=%lu lang=%@ mode=%@ strategy=%@ style=%@ lineStyle=%@ hash=%lu",
            call,
            (unsigned long)[ttml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
            lang ?: @"?",
            settings.mode ?: @"?",
            settings.strategy ?: @"?",
            settings.translationStyle ?: @"?",
+           settings.lineTranslationStyle ?: @"?",
            (unsigned long)ttml.hash);
     [TLTTMLBuilder clearLastWordTimingProvider];
     [TLTTMLBuilder recordNativeTTMLIfWordTimed:ttml];
     [TLTTMLBuilder recordOriginalTTML:ttml];
+    TLResetStyleCaptureForNewSong();
+    TLLogRawTTMLForStyleCapture(@"setTTML-raw", ttml);
 
     if (settings.debugLogging) {
         TLLogHook(lang, chinese, settings.mode, settings.strategy, ttml);
@@ -756,6 +1377,8 @@ static void TLDiagInjectionPaths(NSString *ttml) {
     }
 
     if (chinese && settings.skipChinese) {
+        TLValidateAndLogFinalTTML(ttml, ttml, @"skip-zh", nil, nil, nil, 0,
+                                  [TLTTMLBuilder lastWordTimingProvider], @"skip", @"zh");
         %orig;
         return;
     }
@@ -794,6 +1417,40 @@ static void TLDiagInjectionPaths(NSString *ttml) {
         NSDictionary *metadata = TLReadNowPlayingMetadata();
         NSString *artist = metadata[@"artist"];
         NSString *title = metadata[@"title"];
+        BOOL (^TLMetadataMissing)(NSString *, NSString *) = ^BOOL(NSString *a, NSString *t) {
+            if (t.length == 0 && a.length == 0) {
+                return YES;
+            }
+            if (a.length == 0 &&
+                ([t isEqualToString:@"正在载入…"] ||
+                 [t isEqualToString:@"Loading…"] ||
+                 [t isEqualToString:@"Loading..."])) {
+                return YES;
+            }
+            return NO;
+        };
+        if (TLMetadataMissing(artist, title) && ![NSThread isMainThread]) {
+            int attempts = 0;
+            BOOL resolved = NO;
+            for (int i = 0; i < 20; i++) {
+                usleep(25 * 1000);
+                attempts++;
+                NSDictionary *polled = TLReadNowPlayingMetadata();
+                NSString *polledArtist = polled[@"artist"];
+                NSString *polledTitle = polled[@"title"];
+                if (!TLMetadataMissing(polledArtist, polledTitle)) {
+                    metadata = polled;
+                    artist = polledArtist;
+                    title = polledTitle;
+                    resolved = YES;
+                    break;
+                }
+            }
+            TLDiag(@"firstplay.metadata-wait attempts=%d resolved=%d source=%@ title=«%@»",
+                   attempts, resolved ? 1 : 0,
+                   metadata[@"source"] ?: @"?",
+                   TLClipString(title, 40));
+        }
         double duration = [metadata[@"duration"] doubleValue];
         if (duration <= 0) {
             double lyricDuration = [TLTTMLBuilder durationHintFromTTML:ttml];
@@ -833,11 +1490,13 @@ static void TLDiagInjectionPaths(NSString *ttml) {
             preferredTTMLSource.length == 0) {
             preferredTTMLSource = @"netease";
         }
+        NSString *songSourceOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
         BOOL shouldResolveAppleTranslation =
-            [preferredTTMLSource isEqualToString:@"apple"];
-        TLDiag(@"firstplay.replace.gate enabled=%d source=%@ lowQuality=%d appleID=%d",
+            [songSourceOverride isEqualToString:@"apple"] ||
+            (songSourceOverride.length == 0 && [preferredTTMLSource isEqualToString:@"apple"]);
+        TLDiag(@"firstplay.replace.gate enabled=%d source=%@ override=%@ lowQuality=%d appleID=%d",
                settings.replaceLowQualityLyrics, preferredTTMLSource,
-               lowQualityTTML, hasAppleMusicID);
+               songSourceOverride ?: @"-", lowQualityTTML, hasAppleMusicID);
         if (shouldResolveAppleTranslation) {
             TLDiag(@"firstplay.official-credentials source=settings bearer=%d media=%d identity=%@",
                    TLAppleLyricsAuthorizationToken().length > 0,
@@ -870,14 +1529,28 @@ static void TLDiagInjectionPaths(NSString *ttml) {
                        (unsigned long)originalBytes, replaceMs);
             }
         }
+        if (songSourceOverride.length > 0 && ![songSourceOverride isEqualToString:@"apple"]) {
+            officialAppleTTMLApplied = NO;
+        } else if (shouldResolveAppleTranslation && !officialAppleTTMLApplied &&
+                   [TLTTML inlineOfficialChineseTranslationsInTTML:ttml style:style].length > 0) {
+            officialAppleTTMLApplied = YES;
+        }
+        TLTranslationStyle effectiveStyle = TLEffectiveStyleForTTML(
+            ttml, style, settings.lineTranslationStyle);
         if (officialAppleTTMLApplied) {
-            NSString *bilingual = [TLTTML inlineOfficialChineseTranslationsInTTML:ttml style:style];
+            NSString *bilingual = [TLTTML inlineOfficialChineseTranslationsInTTML:ttml style:effectiveStyle];
             NSString *output = bilingual ?: originalAppleTTML;
-            [TLTTMLBuilder recordTranslationProvider:bilingual.length ? [TLTTMLBuilder currentReplacementInfo][@"provider"] : nil
+            NSString *officialProvider = [TLTTMLBuilder currentReplacementInfo][@"provider"] ?: @"apple";
+            [TLTTMLBuilder recordTranslationProvider:bilingual.length ? officialProvider : nil
                                                state:bilingual.length ? @"ready" : @"missing"];
             [TLTTMLBuilder recordFinalTTML:output];
             TLDiag(@"firstplay.official-translation bilingual=%d bytes=%lu",
                    bilingual.length > 0, (unsigned long)output.length);
+            output = TLCheckedDeliveryTTML(output, originalAppleTTML, @"official",
+                                           artist, title, metadata[@"appleMusicID"], duration,
+                                           [TLTTMLBuilder lastWordTimingProvider],
+                                           bilingual.length ? officialProvider : @"none",
+                                           bilingual.length ? @"ready" : @"missing");
             %orig(output);
             return;
         }
@@ -940,7 +1613,7 @@ static void TLDiagInjectionPaths(NSString *ttml) {
                     [TLTTML injectTranslationsIntoTTML:ttml
                                               strategy:strategy
                                           translations:lateTranslations
-                                                 style:style
+                                                 style:effectiveStyle
                                                   type:type];
                 if (rewritten.length > 0) {
                     TLMatchTrace(@"inject.late.applied in=%lu out=%lu",
@@ -951,6 +1624,10 @@ static void TLDiagInjectionPaths(NSString *ttml) {
                     NSDictionary *receipt = [TLTranslator diagnosticForArtist:artist title:title duration:duration];
                     [TLTTMLBuilder recordTranslationProvider:receipt[@"provider"] state:@"ready"];
                     [TLTTMLBuilder recordFinalTTML:rewritten];
+                    rewritten = TLCheckedDeliveryTTML(rewritten, originalAppleTTML, @"late",
+                                                      artist, title, metadata[@"appleMusicID"], duration,
+                                                      [TLTTMLBuilder lastWordTimingProvider],
+                                                      receipt[@"provider"], @"ready");
                     %orig(rewritten);
                     return;
                 }
@@ -958,9 +1635,13 @@ static void TLDiagInjectionPaths(NSString *ttml) {
                              (unsigned long)lineTimes.count);
             }
             NSDictionary *receipt = [TLTranslator diagnosticForArtist:artist title:title duration:duration];
-            [TLTTMLBuilder recordTranslationProvider:nil state:
-                [receipt[@"state"] isEqual:@"pending"] ? @"pending" : @"missing"];
+            NSString *missState = [receipt[@"state"] isEqual:@"pending"] ? @"pending" : @"missing";
+            [TLTTMLBuilder recordTranslationProvider:nil state:missState];
             [TLTTMLBuilder recordFinalTTML:ttml];
+            ttml = TLCheckedDeliveryTTML(ttml, originalAppleTTML, @"fallback-miss",
+                                         artist, title, metadata[@"appleMusicID"], duration,
+                                         [TLTTMLBuilder lastWordTimingProvider],
+                                         receipt[@"provider"], missState);
             %orig(ttml);
             return;
         }
@@ -973,7 +1654,7 @@ static void TLDiagInjectionPaths(NSString *ttml) {
         NSString *rewritten = [TLTTML injectTranslationsIntoTTML:ttml
                                                         strategy:strategy
                                                     translations:translations
-                                                           style:style
+                                                           style:effectiveStyle
                                                             type:type];
         if (timingCall <= 30) {
             TLDiag(@"firstplay.timing inject=%.2fms",
@@ -1005,6 +1686,10 @@ static void TLDiagInjectionPaths(NSString *ttml) {
             NSDictionary *receipt = [TLTranslator diagnosticForArtist:artist title:title duration:duration];
             [TLTTMLBuilder recordTranslationProvider:receipt[@"provider"] state:@"ready"];
             [TLTTMLBuilder recordFinalTTML:rewritten];
+            rewritten = TLCheckedDeliveryTTML(rewritten, originalAppleTTML, @"hit",
+                                              artist, title, metadata[@"appleMusicID"], duration,
+                                              [TLTTMLBuilder lastWordTimingProvider],
+                                              receipt[@"provider"], @"ready");
             %orig(rewritten);
             return;
         }
@@ -1015,6 +1700,10 @@ static void TLDiagInjectionPaths(NSString *ttml) {
         NSLog(@"[TransLyricEnhanced] translation injection failed, falling back to original TTML");
         [TLTTMLBuilder recordTranslationProvider:nil state:@"rewrite-failed"];
         [TLTTMLBuilder recordFinalTTML:ttml];
+        ttml = TLCheckedDeliveryTTML(ttml, originalAppleTTML, @"fallback-rewrite-failed",
+                                     artist, title, metadata[@"appleMusicID"], duration,
+                                     [TLTTMLBuilder lastWordTimingProvider],
+                                     nil, @"rewrite-failed");
     }
 
     %orig;
@@ -1056,14 +1745,7 @@ static BOOL TLNativeInjectionCached(void) {
 }
 
 static BOOL TLDebugLoggingCached(void) {
-    static BOOL cached = YES;
-    static NSTimeInterval lastRefresh = 0;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - lastRefresh > 2.0) {
-        cached = [TLSettings current].debugLogging;
-        lastRefresh = now;
-    }
-    return cached;
+    return TLLoggingEnabled();
 }
 
 static BOOL TLNativeBackgroundCached(void) {
@@ -1094,12 +1776,96 @@ static BOOL TLNativeBackgroundCached(void) {
 - (NSString *)translationKey;
 @end
 
+static char kTLParserTTMLDataKey;
+
+static NSUInteger TLCountWordTimedLyricsLines(NSArray *lines) {
+    NSUInteger wordLines = 0;
+    for (id line in lines) {
+        @try {
+            NSArray *words = [line valueForKey:@"words"];
+            if ([words isKindOfClass:[NSArray class]] && words.count > 0) {
+                wordLines++;
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+    return wordLines;
+}
+
+static IMP TLOrigParserParseWithError = NULL;
+static id TLParserParseWithError(id self, SEL _cmd, NSError * __autoreleasing *errorPtr) {
+    NSError * __autoreleasing localError = nil;
+    NSError * __autoreleasing *effectivePtr = errorPtr ? errorPtr : &localError;
+    id result = TLOrigParserParseWithError
+        ? ((id (*)(id, SEL, NSError * __autoreleasing *))TLOrigParserParseWithError)(self, _cmd, effectivePtr)
+        : nil;
+    if (TLLoggingEnabled()) {
+        NSError *err = effectivePtr ? *effectivePtr : nil;
+        NSArray *lines = nil;
+        @try {
+            if ([result respondsToSelector:@selector(lyricsLines)]) {
+                lines = [result valueForKey:@"lyricsLines"];
+            }
+        } @catch (NSException *exception) {
+        }
+        NSUInteger wordLines = [lines isKindOfClass:[NSArray class]]
+            ? TLCountWordTimedLyricsLines(lines) : 0;
+        TLDiag(@"diag.parser.parse ok=%d lines=%lu wordLines=%lu errDomain=%@ errCode=%ld errDesc=%@",
+               result != nil,
+               (unsigned long)lines.count,
+               (unsigned long)wordLines,
+               err.domain ?: @"-",
+               (long)(err ? err.code : 0),
+               TLClipString(err.localizedDescription, 120));
+        if (!result || err) {
+            NSData *rawData = objc_getAssociatedObject(self, &kTLParserTTMLDataKey);
+            if ([rawData isKindOfClass:[NSData class]] && rawData.length > 0) {
+                NSString *rawStr = [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding];
+                NSString *cleanHead = [[TLClipString(rawStr, 400)
+                                        stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"]
+                                       stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+                TLDiag(@"diag.parser.fail-head bytes=%lu head=«%@»",
+                       (unsigned long)rawData.length, cleanHead ?: @"(non-utf8)");
+            }
+        }
+    }
+    return result;
+}
+
+static void TLInstallParserDiagnosticHooks(void) {
+    Class parserClass = NSClassFromString(@"MSVLyricsTTMLParser");
+    if (!parserClass) {
+        return;
+    }
+    SEL parseSel = NSSelectorFromString(@"parseWithError:");
+    Method method = class_getInstanceMethod(parserClass, parseSel);
+    if (method && method_getNumberOfArguments(method) == 3) {
+        char returnType[8] = {0};
+        method_getReturnType(method, returnType, sizeof(returnType));
+        if (returnType[0] == '@') {
+            MSHookMessageEx(parserClass, parseSel,
+                            (IMP)TLParserParseWithError, &TLOrigParserParseWithError);
+            TLDiag(@"diag.parser.hook parseWithError=1");
+        }
+    }
+}
+
 %hook MSVLyricsTTMLParser
 
 - (instancetype)initWithTTMLData:(NSData *)data {
     id result = %orig;
+    if (result && data.length > 0 && TLLoggingEnabled()) {
+        objc_setAssociatedObject(result, &kTLParserTTMLDataKey, [data copy],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     TLDiag(@"parser.init bytes=%lu hash=%lu",
            (unsigned long)data.length, (unsigned long)data.hash);
+    if (TLDebugLoggingCached() && data.length > 0) {
+        NSString *rawStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (rawStr.length > 0) {
+            TLLogRawTTMLForStyleCapture(@"parser-init", rawStr);
+        }
+    }
     return result;
 }
 
@@ -1113,10 +1879,13 @@ static BOOL TLNativeBackgroundCached(void) {
             ? [info valueForKey:@"lyricsLines"] : nil;
         NSString *language = [info respondsToSelector:@selector(language)]
             ? [info valueForKey:@"language"] : @"?";
-        TLDiag(@"parser.info language=%@ translations=%lu lines=%lu",
+        NSUInteger wordLines = [lines isKindOfClass:[NSArray class]]
+            ? TLCountWordTimedLyricsLines(lines) : 0;
+        TLDiag(@"diag.parser.info language=%@ lines=%lu wordLines=%lu translations=%lu",
                language ?: @"?",
-               (unsigned long)translations.count,
-               (unsigned long)lines.count);
+               (unsigned long)lines.count,
+               (unsigned long)wordLines,
+               (unsigned long)translations.count);
         if (!TLDiagMinimal) {
             [[TLLogStore shared] appendEvent:
                 [NSString stringWithFormat:@"native-info language=%@ translations=%@ lines=%lu",
@@ -1214,7 +1983,9 @@ static void TLAttachBackgroundVocals(id info, NSString *source) {
 
 - (void)setLyricsLines:(NSArray *)lines {
     %orig;
-    TLDiag(@"parser.lines count=%lu", (unsigned long)lines.count);
+    NSUInteger wordLines = TLLoggingEnabled() ? TLCountWordTimedLyricsLines(lines) : 0;
+    TLDiag(@"parser.lines count=%lu wordLines=%lu",
+           (unsigned long)lines.count, (unsigned long)wordLines);
     // A new song: re-arm the first-line harmony reservation from scratch.
     TLSawIntroOrFirstLine = NO;
     TLReservedLineView = nil;
@@ -1267,6 +2038,8 @@ static void TLAttachBackgroundVocals(id info, NSString *source) {
     }
     TLDiag(@"firstplay.parser lines=%lu firstStart=%.2f reserve=%d",
            (unsigned long)lines.count, TLFirstLyricStart, TLReserveActive);
+    TLResetStyleCaptureForNewSong();
+    TLLogParsedLyricsModelForStyleCapture(self, lines);
     TLAttachBackgroundVocals(self, @"lines");
 }
 
@@ -1368,10 +2141,29 @@ static void TLAttachBackgroundVocals(id info, NSString *source) {
 
 %end
 
+static __thread BOOL TLReadingRealPlayerMuted = NO;
+
 %hook AVPlayer
 
+- (instancetype)initWithPlayerItem:(AVPlayerItem *)item {
+    id result = %orig;
+    if ([result isKindOfClass:[AVQueuePlayer class]]) {
+        TLRegisterQueuePlayer((AVQueuePlayer *)result);
+        TLScheduleQueuePrefetchCheck(@"avplayer.initWithPlayerItem");
+    }
+    return result;
+}
+
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
+    %orig;
+    if ([self isKindOfClass:[AVQueuePlayer class]]) {
+        TLRegisterQueuePlayer((AVQueuePlayer *)self);
+        TLScheduleQueuePrefetchCheck(@"avplayer.replaceCurrentItem");
+    }
+}
+
 - (BOOL)isMuted {
-    if (TLForceUnmuteCached()) {
+    if (!TLReadingRealPlayerMuted && TLForceUnmuteCached()) {
         return NO;
     }
     return %orig;
@@ -1383,6 +2175,52 @@ static void TLAttachBackgroundVocals(id info, NSString *source) {
         return;
     }
     %orig;
+}
+
+%end
+
+%hook AVQueuePlayer
+
+- (instancetype)init {
+    id result = %orig;
+    if (result) {
+        TLRegisterQueuePlayer((AVQueuePlayer *)result);
+        TLScheduleQueuePrefetchCheck(@"queue.init");
+    }
+    return result;
+}
+
+- (instancetype)initWithItems:(NSArray<AVPlayerItem *> *)items {
+    id result = %orig;
+    if (result) {
+        TLRegisterQueuePlayer((AVQueuePlayer *)result);
+        TLScheduleQueuePrefetchCheck(@"queue.initWithItems");
+    }
+    return result;
+}
+
+- (void)insertItem:(AVPlayerItem *)item afterItem:(AVPlayerItem *)afterItem {
+    %orig;
+    TLRegisterQueuePlayer(self);
+    TLScheduleQueuePrefetchCheck(@"queue.insertItem");
+}
+
+- (void)removeItem:(AVPlayerItem *)item {
+    %orig;
+    TLRegisterQueuePlayer(self);
+    TLScheduleQueuePrefetchCheck(@"queue.removeItem");
+}
+
+- (void)removeAllItems {
+    %orig;
+    TLRegisterQueuePlayer(self);
+    TLScheduleQueuePrefetchCheck(@"queue.removeAllItems");
+}
+
+- (void)advanceToNextItem {
+    %orig;
+    TLRegisterQueuePlayer(self);
+    TLScheduleQueuePrefetchCheck(@"queue.advanceToNextItem");
 }
 
 %end
@@ -1733,6 +2571,107 @@ static void TLApplyReserveHeight(UIScrollView *scrollView,
                                  UIView *lineView,
                                  BOOL reserve);
 
+static NSString *TLLabelStyleSummaryForDiag(UILabel *label) {
+    if (![label isKindOfClass:[UILabel class]]) {
+        return @"";
+    }
+    NSString *fontDesc = TLFormatFontForDiag(label.font);
+    NSString *colorDesc = TLFormatColorForDiag(label.textColor);
+    NSAttributedString *attr = label.attributedText;
+    NSString *runs = (attr.length > 0) ? TLFormatAttributedRunsForDiag(attr, 4) : @"";
+    NSString *plain = TLEscapeSingleLineForDiag(label.text, 50);
+    return [NSString stringWithFormat:@"font=%@ color=%@ lines=%ld attrRuns=[%@] text=«%@»",
+            fontDesc, colorDesc, (long)label.numberOfLines, runs, plain];
+}
+
+static void TLAppendViewTreeStyleDiag(UIView *view, int depth, int maxDepth,
+                                      NSMutableArray<NSString *> *out,
+                                      NSUInteger maxNodes) {
+    if (!view || depth > maxDepth || out.count >= maxNodes) {
+        return;
+    }
+    NSString *clsName = NSStringFromClass([view class]);
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    [parts addObject:[NSString stringWithFormat:@"%d:%@ frame=%.0f,%.0f,%.0fx%.0f h=%d a=%.2f",
+                      depth, clsName,
+                      view.frame.origin.x, view.frame.origin.y,
+                      view.frame.size.width, view.frame.size.height,
+                      view.hidden ? 1 : 0, view.alpha]];
+    if ([view isKindOfClass:[UILabel class]]) {
+        [parts addObject:TLLabelStyleSummaryForDiag((UILabel *)view)];
+    } else if ([view isKindOfClass:[UITextView class]]) {
+        UITextView *tv = (UITextView *)view;
+        NSString *runs = (tv.attributedText.length > 0)
+            ? TLFormatAttributedRunsForDiag(tv.attributedText, 4) : @"";
+        [parts addObject:[NSString stringWithFormat:@"font=%@ attrRuns=[%@] text=«%@»",
+                          TLFormatFontForDiag(tv.font), runs,
+                          TLEscapeSingleLineForDiag(tv.text, 50)]];
+    } else if ([clsName containsString:@"MusicTextContentView"] ||
+               [clsName containsString:@"SBS_TextContentView"]) {
+        TLLogClassIvarsOnce([view class]);
+        for (NSString *ivarName in @[@"label", @"selectedLabel", @"primaryTextView", @"backgroundTextView"]) {
+            id ivarVal = TLReadObjectIvar(view, ivarName.UTF8String);
+            if (!ivarVal) {
+                continue;
+            }
+            if ([ivarVal isKindOfClass:[UILabel class]]) {
+                [parts addObject:[NSString stringWithFormat:@"ivar.%@={%@}",
+                                  ivarName, TLLabelStyleSummaryForDiag((UILabel *)ivarVal)]];
+            } else {
+                NSString *subText = @"";
+                id attrVal = TLSafeValueForKey(ivarVal, @"attributedText");
+                if ([attrVal isKindOfClass:[NSAttributedString class]]) {
+                    subText = TLFormatAttributedRunsForDiag((NSAttributedString *)attrVal, 3);
+                } else {
+                    id txtVal = TLSafeValueForKey(ivarVal, @"text");
+                    if ([txtVal isKindOfClass:[NSString class]]) {
+                        subText = TLEscapeSingleLineForDiag((NSString *)txtVal, 40);
+                    }
+                }
+                [parts addObject:[NSString stringWithFormat:@"ivar.%@=%@(%@)",
+                                  ivarName, NSStringFromClass([ivarVal class]), subText]];
+            }
+        }
+        id contentAttr = TLReadObjectIvar(view, "attributedText") ?: TLSafeValueForKey(view, @"attributedText");
+        if ([contentAttr isKindOfClass:[NSAttributedString class]]) {
+            [parts addObject:[NSString stringWithFormat:@"ivar.attr=[%@]",
+                              TLFormatAttributedRunsForDiag((NSAttributedString *)contentAttr, 4)]];
+        }
+    }
+    [out addObject:[parts componentsJoinedByString:@" "]];
+    for (UIView *subview in view.subviews) {
+        if (out.count >= maxNodes) {
+            break;
+        }
+        TLAppendViewTreeStyleDiag(subview, depth + 1, maxDepth, out, maxNodes);
+    }
+}
+
+static void TLLogLineViewHierarchyForStyleCapture(UIView *lineView, CGSize outSize) {
+    if (!lineView || !TLDebugLoggingCached()) {
+        return;
+    }
+    NSValue *ptrVal = [NSValue valueWithPointer:(__bridge const void *)lineView];
+    NSLock *lock = TLStyleCaptureLock();
+    [lock lock];
+    if (TLStyleCaptureLineViewCount >= 12 ||
+        [TLStyleCaptureLineViewPtrs() containsObject:ptrVal]) {
+        [lock unlock];
+        return;
+    }
+    [TLStyleCaptureLineViewPtrs() addObject:ptrVal];
+    TLStyleCaptureLineViewCount++;
+    unsigned long sampleIdx = TLStyleCaptureLineViewCount;
+    [lock unlock];
+
+    TLLogClassIvarsOnce([lineView class]);
+    NSMutableArray<NSString *> *nodes = [NSMutableArray array];
+    TLAppendViewTreeStyleDiag(lineView, 0, 4, nodes, 18);
+    NSString *treeStr = [nodes componentsJoinedByString:@" | "];
+    TLDiag(@"diag.style.view#%lu out=%.1fx%.1f tree=%@",
+           sampleIdx, outSize.width, outSize.height, TLClipString(treeStr, 1800));
+}
+
 static CGSize TLLineViewSizeThatFits(id self, SEL _cmd, CGSize size) {
     if (!TLOrigLineViewSizeThatFits) {
         return size;
@@ -1740,6 +2679,7 @@ static CGSize TLLineViewSizeThatFits(id self, SEL _cmd, CGSize size) {
     static unsigned long diagCount = 0;
     unsigned long diagCall = __sync_fetch_and_add(&diagCount, 1) + 1;
     CGSize result = TLOrigLineViewSizeThatFits(self, _cmd, size);
+    TLLogLineViewHierarchyForStyleCapture((UIView *)self, result);
     if (TLInterludeMeasuringLayout && (UIView *)self == TLInterludeReservedLineView)
         TLInterludeMeasurementCount++;
     static unsigned long labelDiagCount = 0;
@@ -2681,6 +3621,34 @@ static CTFramesetterRef TLFramesetterCreateWithAttributedString(CFAttributedStri
                        (unsigned long)string.length, clipped);
             }
         }
+        if (TLDebugLoggingCached() && string.length > 0) {
+            NSLock *lock = TLStyleCaptureLock();
+            [lock lock];
+            BOOL active = TLStyleCaptureLyricsActive;
+            unsigned long currentCount = TLStyleCaptureFramesetterCount;
+            [lock unlock];
+            if (active && currentCount < 40) {
+                NSString *runsSummary = TLFormatAttributedRunsForDiag(input, 8);
+                NSString *dedupKey = [NSString stringWithFormat:@"%lu:%lu",
+                                      (unsigned long)string.hash,
+                                      (unsigned long)runsSummary.hash];
+                [lock lock];
+                BOOL shouldLog = TLStyleCaptureLyricsActive &&
+                                 TLStyleCaptureFramesetterCount < 40 &&
+                                 ![TLStyleCaptureFramesetterKeys() containsObject:dedupKey];
+                unsigned long sampleIdx = 0;
+                if (shouldLog) {
+                    [TLStyleCaptureFramesetterKeys() addObject:dedupKey];
+                    TLStyleCaptureFramesetterCount++;
+                    sampleIdx = TLStyleCaptureFramesetterCount;
+                }
+                [lock unlock];
+                if (shouldLog) {
+                    TLDiag(@"diag.style.ct#%lu len=%lu runs=[%@]",
+                           sampleIdx, (unsigned long)string.length, runsSummary);
+                }
+            }
+        }
     }
     return TLOrigFramesetterCreate(attrString);
 }
@@ -2828,6 +3796,11 @@ static void TLDumpTextTreeFromRoot(UIView *root, NSString *reason) {
 static IMP TLOrigLyricsSetText = NULL;
 static void TLLyricsSetText(id self, SEL _cmd, NSString *text) {
     TLLogLyricsModel(self, @"setText");
+    if (TLDebugLoggingCached() && text.length > 0) {
+        TLDiag(@"diag.style.static-text len=%lu head=«%@»",
+               (unsigned long)text.length,
+               TLEscapeSingleLineForDiag(text, 400));
+    }
     if (TLOrigLyricsSetText) {
         ((void (*)(id, SEL, NSString *))TLOrigLyricsSetText)(self, _cmd, text);
     }
@@ -3148,6 +4121,942 @@ static NSString *TLAlbumTitleFromSong(id song) {
     id album = TLGetter(song, @"album");
     id title = TLGetter(album, @"title");
     return [title isKindOfClass:[NSString class]] ? title : nil;
+}
+
+// MARK: - Queue TTML & translation prefetch
+
+@protocol TLStoreLyricsResponseProtocol <NSObject>
+@optional
+- (nullable NSString *)lyricsContent;
+- (nullable NSString *)TTML;
+- (nullable id)lyrics;
+@end
+
+@protocol TLStoreLyricsRequestOperationProtocol <NSObject>
+@optional
+- (void)setSongAdamID:(long long)adamID;
+- (void)setResponseHandler:(void (^)(id<TLStoreLyricsResponseProtocol> _Nullable response, NSError * _Nullable error))handler;
+@end
+
+static NSLock *TLPrefetchStateLock = nil;
+static NSHashTable<AVQueuePlayer *> *TLTrackedQueuePlayers = nil;
+static __weak AVQueuePlayer *TLActiveMusicQueuePlayer = nil;
+static NSMapTable<AVPlayerItem *, id> *TLPlayerItemMPItemMap = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *TLPrefetchAttemptState = nil;
+static NSMutableArray<NSString *> *TLPrefetchAttemptOrder = nil;
+static NSMutableSet<NSString *> *TLPrefetchInFlightKeys = nil;
+static NSOperationQueue *TLStoreLyricsOpQueue = nil;
+static dispatch_queue_t TLPrefetchWorkQueue = nil;
+static uint64_t TLPrefetchPendingGeneration = 0;
+static NSString *TLPrefetchTriggerReason = nil;
+static NSString *TLLastLoggedQueueSignature = nil;
+static NSString *TLLastRetryQueueSignature = nil;
+
+static void TLEnsureQueuePrefetchState(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        TLPrefetchStateLock = [[NSLock alloc] init];
+        TLTrackedQueuePlayers = [NSHashTable weakObjectsHashTable];
+        TLPlayerItemMPItemMap = [NSMapTable weakToWeakObjectsMapTable];
+        TLPrefetchAttemptState = [NSMutableDictionary dictionary];
+        TLPrefetchAttemptOrder = [NSMutableArray array];
+        TLPrefetchInFlightKeys = [NSMutableSet set];
+        TLStoreLyricsOpQueue = [[NSOperationQueue alloc] init];
+        TLStoreLyricsOpQueue.name = @"com.goddancing.translyric.ttml-prefetch";
+        TLStoreLyricsOpQueue.maxConcurrentOperationCount = 2;
+        TLStoreLyricsOpQueue.qualityOfService = NSQualityOfServiceUtility;
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        TLPrefetchWorkQueue = dispatch_queue_create(
+            "com.goddancing.translyric.prefetch-work", attr);
+    });
+}
+
+static void TLResetQueuePrefetchCache(void) {
+    TLEnsureQueuePrefetchState();
+    [TLPrefetchStateLock lock];
+    [TLPrefetchAttemptState removeAllObjects];
+    [TLPrefetchAttemptOrder removeAllObjects];
+    TLLastLoggedQueueSignature = nil;
+    TLLastRetryQueueSignature = nil;
+    [TLPrefetchStateLock unlock];
+}
+
+static void TLRegisterQueuePlayer(AVQueuePlayer *player) {
+    if (!player || ![player isKindOfClass:[AVQueuePlayer class]]) {
+        return;
+    }
+    TLEnsureQueuePrefetchState();
+    [TLPrefetchStateLock lock];
+    [TLTrackedQueuePlayers addObject:player];
+    [TLPrefetchStateLock unlock];
+}
+
+static id TLSafeObjectGetter(id object, NSString *name) {
+    if (!object || name.length == 0) {
+        return nil;
+    }
+    SEL selector = NSSelectorFromString(name);
+    if (![object respondsToSelector:selector]) {
+        return nil;
+    }
+    NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+    if (!signature || !signature.methodReturnType || signature.methodReturnType[0] != '@') {
+        return nil;
+    }
+    @try {
+        return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static long long TLSafePositiveInt64Getter(id object, NSString *name) {
+    if (!object || name.length == 0) {
+        return 0;
+    }
+    SEL selector = NSSelectorFromString(name);
+    if (![object respondsToSelector:selector]) {
+        return 0;
+    }
+    NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+    if (!signature || !signature.methodReturnType) {
+        return 0;
+    }
+    const char *returnType = signature.methodReturnType;
+    @try {
+        long long value = 0;
+        switch (returnType[0]) {
+            case 'q':
+                value = ((long long (*)(id, SEL))objc_msgSend)(object, selector);
+                break;
+            case 'Q': {
+                unsigned long long raw = ((unsigned long long (*)(id, SEL))objc_msgSend)(object, selector);
+                value = raw <= (unsigned long long)LLONG_MAX ? (long long)raw : 0;
+                break;
+            }
+            case 'l':
+                value = (long long)((long (*)(id, SEL))objc_msgSend)(object, selector);
+                break;
+            case 'L': {
+                unsigned long raw = ((unsigned long (*)(id, SEL))objc_msgSend)(object, selector);
+                value = raw <= (unsigned long)LLONG_MAX ? (long long)raw : 0;
+                break;
+            }
+            case 'i':
+                value = (long long)((int (*)(id, SEL))objc_msgSend)(object, selector);
+                break;
+            case 'I':
+                value = (long long)((unsigned int (*)(id, SEL))objc_msgSend)(object, selector);
+                break;
+            case '@': {
+                id raw = ((id (*)(id, SEL))objc_msgSend)(object, selector);
+                NSString *catalogID = [TLAppleMusicIdentity catalogIDFromValue:raw];
+                value = catalogID.length > 0 ? catalogID.longLongValue : 0;
+                break;
+            }
+            default:
+                value = 0;
+                break;
+        }
+        return value > 0 ? value : 0;
+    } @catch (NSException *exception) {
+        return 0;
+    }
+}
+
+static BOOL TLPlayerIsReallyMuted(AVPlayer *player) {
+    if (!player) {
+        return NO;
+    }
+    TLReadingRealPlayerMuted = YES;
+    BOOL muted = NO;
+    @try {
+        muted = [player isMuted];
+    } @catch (NSException *exception) {
+        muted = NO;
+    }
+    TLReadingRealPlayerMuted = NO;
+    return muted;
+}
+
+static BOOL TLPlayerItemHasVideo(AVPlayerItem *item) {
+    if (!item) {
+        return NO;
+    }
+    @try {
+        CGSize size = item.presentationSize;
+        return size.width > 0.0 && size.height > 0.0;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+static BOOL TLSafeBoolGetter(id object, NSString *name, BOOL defaultValue) {
+    if (!object || name.length == 0) {
+        return defaultValue;
+    }
+    SEL selector = NSSelectorFromString(name);
+    if (![object respondsToSelector:selector]) {
+        return defaultValue;
+    }
+    NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+    if (!signature || !signature.methodReturnType) {
+        return defaultValue;
+    }
+    const char *returnType = signature.methodReturnType;
+    @try {
+        if (returnType[0] == 'B') {
+            return ((BOOL (*)(id, SEL))objc_msgSend)(object, selector);
+        }
+        if (returnType[0] == 'c') {
+            return ((signed char (*)(id, SEL))objc_msgSend)(object, selector) != 0;
+        }
+        if (returnType[0] == 'i' || returnType[0] == 'I') {
+            return ((int (*)(id, SEL))objc_msgSend)(object, selector) != 0;
+        }
+    } @catch (NSException *exception) {
+    }
+    return defaultValue;
+}
+
+static double TLPlayerItemAudioDuration(AVPlayerItem *item) {
+    if (!item) {
+        return 0;
+    }
+    double dur = 0.0;
+    @try {
+        CMTime duration = item.duration;
+        if (CMTIME_IS_NUMERIC(duration) && !CMTIME_IS_INDEFINITE(duration)) {
+            double seconds = CMTimeGetSeconds(duration);
+            if (isfinite(seconds) && seconds > 0.0) {
+                dur = seconds;
+            }
+        }
+        CMTime fwdEnd = item.forwardPlaybackEndTime;
+        if (CMTIME_IS_NUMERIC(fwdEnd) && !CMTIME_IS_INDEFINITE(fwdEnd)) {
+            double end = CMTimeGetSeconds(fwdEnd);
+            if (isfinite(end) && end > 0.0 && (dur <= 0.0 || end < dur)) {
+                dur = end;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return dur;
+}
+
+static id TLUnwrapSongFromMPAVItem(id mpItem) {
+    id generic = TLSafeObjectGetter(mpItem, @"modelGenericObject");
+    if (!generic) {
+        return nil;
+    }
+    id song = TLSafeObjectGetter(generic, @"song");
+    if (song) {
+        return song;
+    }
+    id anyObject = TLSafeObjectGetter(generic, @"anyObject");
+    if (!anyObject) {
+        return nil;
+    }
+    id playlistSong = TLSafeObjectGetter(anyObject, @"song");
+    return playlistSong ?: anyObject;
+}
+
+static double TLResolvedDurationForPlayerItem(AVPlayerItem *item, id mpItem) {
+    double dur = TLPlayerItemAudioDuration(item);
+    if (dur <= 0.0 && mpItem) {
+        dur = TLGetterDouble(mpItem, @"durationIfAvailable");
+        if (!isfinite(dur) || dur <= 0.0) {
+            SEL validSel = NSSelectorFromString(@"durationIsValid");
+            if (![mpItem respondsToSelector:validSel] ||
+                TLSafeBoolGetter(mpItem, @"durationIsValid", NO)) {
+                dur = TLGetterDouble(mpItem, @"durationInSeconds");
+            } else {
+                dur = 0.0;
+            }
+        }
+        if (!isfinite(dur) || dur <= 0.0) {
+            id song = TLUnwrapSongFromMPAVItem(mpItem);
+            if (song) {
+                dur = TLGetterDouble(song, @"duration");
+            }
+        }
+    }
+    return (isfinite(dur) && dur > 0.0) ? dur : 0.0;
+}
+
+static NSDictionary *TLExtractTrackMetadata(id mpItem, AVPlayerItem *playerItem) {
+    id song = TLUnwrapSongFromMPAVItem(mpItem);
+
+    NSString *title = TLSafeObjectGetter(mpItem, @"mainTitle");
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) {
+        id songTitle = TLSafeObjectGetter(song, @"title");
+        title = [songTitle isKindOfClass:[NSString class]] ? songTitle : @"";
+    }
+
+    NSString *artist = TLSafeObjectGetter(mpItem, @"artist");
+    if (![artist isKindOfClass:[NSString class]] || artist.length == 0) {
+        artist = TLArtistName(TLSafeObjectGetter(song, @"artist")) ?: @"";
+    }
+
+    NSString *album = TLSafeObjectGetter(mpItem, @"album");
+    if (![album isKindOfClass:[NSString class]] || album.length == 0) {
+        album = TLAlbumTitleFromSong(song) ?: @"";
+    }
+
+    double duration = TLResolvedDurationForPlayerItem(playerItem, mpItem);
+
+    long long adamID = TLSafePositiveInt64Getter(mpItem, @"storeItemInt64ID");
+    if (adamID <= 0) {
+        adamID = TLSafePositiveInt64Getter(mpItem, @"storeSubscriptionAdamID");
+    }
+    if (adamID <= 0 && song) {
+        id identifiers = TLSafeObjectGetter(song, @"identifiers");
+        id universalStore = TLSafeObjectGetter(identifiers, @"universalStore");
+        if (universalStore) {
+            adamID = TLSafePositiveInt64Getter(universalStore, @"subscriptionAdamID");
+            if (adamID <= 0) {
+                adamID = TLSafePositiveInt64Getter(universalStore, @"adamID");
+            }
+            if (adamID <= 0) {
+                adamID = TLSafePositiveInt64Getter(universalStore, @"purchasedAdamID");
+            }
+        }
+        if (adamID <= 0) {
+            NSString *catalogID = [TLAppleMusicIdentity catalogIDFromSong:song];
+            if (catalogID.length > 0) {
+                adamID = catalogID.longLongValue;
+            }
+        }
+    }
+
+    return @{
+        @"title": title ?: @"",
+        @"artist": artist ?: @"",
+        @"album": album ?: @"",
+        @"duration": @(duration),
+        @"adamID": @(adamID),
+    };
+}
+
+static double TLDurationFromTrackedPlayer(NSString *artist, NSString *title,
+                                          NSString *appleMusicID) {
+    TLEnsureQueuePrefetchState();
+    NSMutableArray<AVPlayerItem *> *orderedItems = [NSMutableArray array];
+    NSMutableArray<NSArray *> *mappedPairs = [NSMutableArray array];
+
+    [TLPrefetchStateLock lock];
+    AVQueuePlayer *activePlayer = TLActiveMusicQueuePlayer;
+    NSArray<AVQueuePlayer *> *players = TLTrackedQueuePlayers.allObjects ?: @[];
+    for (AVPlayerItem *key in TLPlayerItemMPItemMap) {
+        id mp = [TLPlayerItemMPItemMap objectForKey:key];
+        if (key && mp) {
+            [mappedPairs addObject:@[key, mp]];
+        }
+    }
+    [TLPrefetchStateLock unlock];
+
+    if (activePlayer) {
+        @try {
+            AVPlayerItem *current = activePlayer.currentItem;
+            if (current) {
+                [orderedItems addObject:current];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+    for (AVQueuePlayer *player in players) {
+        if (player == activePlayer) {
+            continue;
+        }
+        @try {
+            AVPlayerItem *current = player.currentItem;
+            if (current && ![orderedItems containsObject:current]) {
+                [orderedItems addObject:current];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+
+    NSMutableArray<NSArray *> *candidates = [NSMutableArray arrayWithCapacity:mappedPairs.count];
+    for (AVPlayerItem *playerItem in orderedItems) {
+        for (NSArray *pair in mappedPairs) {
+            if (pair[0] == playerItem) {
+                [candidates addObject:pair];
+                break;
+            }
+        }
+    }
+    for (NSArray *pair in mappedPairs) {
+        if (![orderedItems containsObject:pair[0]]) {
+            [candidates addObject:pair];
+        }
+    }
+
+    for (NSArray *pair in candidates) {
+        AVPlayerItem *playerItem = pair[0];
+        id mpItem = pair[1];
+        NSDictionary *meta = TLExtractTrackMetadata(mpItem, playerItem);
+        long long metaAdamID = [meta[@"adamID"] longLongValue];
+        NSString *metaID = metaAdamID > 0 ? [NSString stringWithFormat:@"%lld", metaAdamID] : nil;
+        BOOL idMatch = appleMusicID.length > 0 && metaID.length > 0 &&
+                       [metaID isEqualToString:appleMusicID];
+        BOOL titleMatch = TLMetadataStringMatches(meta[@"title"], title) &&
+                          (artist.length == 0 || [meta[@"artist"] length] == 0 ||
+                           TLMetadataStringMatches(meta[@"artist"], artist));
+        if (idMatch || titleMatch) {
+            double dur = [meta[@"duration"] doubleValue];
+            if (dur > 0) {
+                return dur;
+            }
+        }
+    }
+    return 0.0;
+}
+
+static NSString *TLPrefetchKeyForTrack(long long adamID, NSString *title,
+                                       NSString *artist, double duration) {
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *normTitle = [[(title ?: @"") stringByTrimmingCharactersInSet:ws] lowercaseString];
+    NSString *normArtist = [[(artist ?: @"") stringByTrimmingCharactersInSet:ws] lowercaseString];
+    long long durSec = duration > 0 ? llround(duration) : 0;
+    if (adamID > 0) {
+        return [NSString stringWithFormat:@"adam:%lld|%@|%@|%lld",
+                adamID, normTitle, normArtist, durSec];
+    }
+    if (normTitle.length > 0) {
+        return [NSString stringWithFormat:@"meta:%@|%@|%lld",
+                normTitle, normArtist, durSec];
+    }
+    return nil;
+}
+
+static BOOL TLShouldAttemptPrefetchKey(NSString *key) {
+    if (key.length == 0) {
+        return NO;
+    }
+    [TLPrefetchStateLock lock];
+    BOOL inFlight = [TLPrefetchInFlightKeys containsObject:key];
+    NSNumber *state = TLPrefetchAttemptState[key];
+    [TLPrefetchStateLock unlock];
+    if (inFlight) {
+        return NO;
+    }
+    if (state) {
+        double val = state.doubleValue;
+        if (val < 0) {
+            return NO;
+        }
+        if (CACurrentMediaTime() - val < 30.0) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void TLMarkPrefetchAttemptState(NSString *key, double stateValue) {
+    if (key.length == 0) {
+        return;
+    }
+    [TLPrefetchStateLock lock];
+    [TLPrefetchAttemptOrder removeObject:key];
+    [TLPrefetchAttemptOrder addObject:key];
+    TLPrefetchAttemptState[key] = @(stateValue);
+    while (TLPrefetchAttemptOrder.count > 256) {
+        NSString *oldest = TLPrefetchAttemptOrder.firstObject;
+        [TLPrefetchAttemptOrder removeObjectAtIndex:0];
+        if (oldest) {
+            [TLPrefetchAttemptState removeObjectForKey:oldest];
+        }
+    }
+    [TLPrefetchStateLock unlock];
+}
+
+static NSString *TLExtractTTMLFromLyricsResponse(id<TLStoreLyricsResponseProtocol> response) {
+    if (!response) {
+        return nil;
+    }
+    if ([response isKindOfClass:[NSString class]]) {
+        NSString *direct = (NSString *)response;
+        return direct.length > 0 ? direct : nil;
+    }
+    id ttml = TLSafeObjectGetter(response, @"TTML");
+    if ([ttml isKindOfClass:[NSString class]] && [(NSString *)ttml length] > 0) {
+        return ttml;
+    }
+    id content = TLSafeObjectGetter(response, @"lyricsContent");
+    if ([content isKindOfClass:[NSString class]] && [(NSString *)content length] > 0) {
+        return content;
+    }
+    id lyricsObj = TLSafeObjectGetter(response, @"lyrics");
+    if ([lyricsObj isKindOfClass:[NSString class]] && [(NSString *)lyricsObj length] > 0) {
+        return lyricsObj;
+    }
+    if (lyricsObj) {
+        id nestedTTML = TLSafeObjectGetter(lyricsObj, @"TTML");
+        if ([nestedTTML isKindOfClass:[NSString class]] && [(NSString *)nestedTTML length] > 0) {
+            return nestedTTML;
+        }
+        id nestedContent = TLSafeObjectGetter(lyricsObj, @"lyricsContent");
+        if ([nestedContent isKindOfClass:[NSString class]] && [(NSString *)nestedContent length] > 0) {
+            return nestedContent;
+        }
+    }
+    return nil;
+}
+
+static void TLHandlePrefetchedTTML(NSString *ttml,
+                                   NSUInteger slot,
+                                   long long adamID,
+                                   NSString *title,
+                                   NSString *artist,
+                                   NSString *album,
+                                   double duration,
+                                   double elapsedMs,
+                                   TLSettings *settings) {
+    double ttmlLastEnd = [TLTTMLBuilder durationHintFromTTML:ttml];
+    if (duration > 0 && ttmlLastEnd > duration + 10.0) {
+        TLDiag(@"prefetch.ttml.reject reason=duration-mismatch slot=%lu adamID=%lld lastEnd=%.1f dur=%.1f title=«%@»",
+               (unsigned long)slot, adamID, ttmlLastEnd, duration, TLClipString(title, 40));
+        return;
+    }
+
+    double effectiveDuration = duration > 0 ? duration : ttmlLastEnd;
+    NSString *adamIDString = adamID > 0 ? [NSString stringWithFormat:@"%lld", adamID] : nil;
+    unsigned long bytes = (unsigned long)[ttml lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    TLDiag(@"prefetch.ttml.ok slot=%lu adamID=%lld bytes=%lu ms=%.1f dur=%.1f title=«%@» artist=«%@»",
+           (unsigned long)slot, adamID, bytes, elapsedMs, effectiveDuration,
+           TLClipString(title, 40), TLClipString(artist, 40));
+    TLMatchTrace(@"prefetch.ttml.ok slot=%lu adamID=%lld bytes=%lu ms=%.1f title=«%@»",
+                 (unsigned long)slot, adamID, bytes, elapsedMs, title ?: @"");
+
+    NSString *lang = [TLTTML languageFromTTML:ttml];
+    if (settings.skipChinese && [[lang lowercaseString] hasPrefix:@"zh"]) {
+        TLDiag(@"prefetch.ttml.skip-chinese slot=%lu adamID=%lld lang=%@ title=«%@»",
+               (unsigned long)slot, adamID, lang ?: @"?", TLClipString(title, 40));
+        return;
+    }
+
+    if (title.length > 0) {
+        [TLTranslator registerReferenceTTML:ttml artist:artist title:title];
+        if ([TLTranslator hasCachedTranslationForArtist:artist title:title duration:effectiveDuration]) {
+            TLDiag(@"prefetch.trans.cached slot=%lu title=«%@» artist=«%@»",
+                   (unsigned long)slot, TLClipString(title, 40), TLClipString(artist, 40));
+        } else {
+            NSString *titleCopy = [title copy];
+            NSString *artistCopy = [artist copy];
+            [TLTranslator prefetchForArtist:artist
+                                      title:title
+                                      album:album
+                               appleMusicID:adamIDString
+                                   duration:effectiveDuration
+                                 completion:^(BOOL ready) {
+                TLDiag(@"prefetch.trans.ready slot=%lu ready=%d title=«%@» artist=«%@»",
+                       (unsigned long)slot, ready,
+                       TLClipString(titleCopy, 40), TLClipString(artistCopy, 40));
+            }];
+        }
+    }
+
+    if (settings.replaceLowQualityLyrics) {
+        NSDictionary *sourcePreferences =
+            [NSDictionary dictionaryWithContentsOfFile:TLPreferencesPath()];
+        NSArray *sourceOrder = sourcePreferences[@"TTMLSourceOrder"];
+        NSString *preferredTTMLSource =
+            [sourceOrder isKindOfClass:NSArray.class] &&
+                    [sourceOrder.firstObject isKindOfClass:NSString.class]
+                ? sourceOrder.firstObject
+                : sourcePreferences[TLKeyTTMLSource];
+        NSString *songSourceOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
+        BOOL preferApple = [songSourceOverride isEqualToString:@"apple"] ||
+            (songSourceOverride.length == 0 &&
+             [preferredTTMLSource isKindOfClass:NSString.class] &&
+             [preferredTTMLSource isEqualToString:@"apple"]);
+        if ([TLTTMLBuilder isLowQualityTTML:ttml] || preferApple) {
+            [TLTTMLBuilder prefetchReplacementForTTML:ttml
+                                               artist:artist
+                                                title:title
+                                                album:album
+                                         appleMusicID:adamIDString
+                                             duration:effectiveDuration];
+        }
+    }
+}
+
+static void TLPrefetchTrackMetadata(NSDictionary *meta, NSUInteger slot, TLSettings *settings) {
+    NSString *title = meta[@"title"] ?: @"";
+    NSString *artist = meta[@"artist"] ?: @"";
+    NSString *album = meta[@"album"] ?: @"";
+    double duration = [meta[@"duration"] doubleValue];
+    long long adamID = [meta[@"adamID"] longLongValue];
+
+    NSString *key = TLPrefetchKeyForTrack(adamID, title, artist, duration);
+    if (!TLShouldAttemptPrefetchKey(key)) {
+        return;
+    }
+
+    BOOL hasCachedTranslation = title.length > 0 &&
+        [TLTranslator hasCachedTranslationForArtist:artist title:title duration:duration];
+    if (adamID > 0 && !settings.replaceLowQualityLyrics && hasCachedTranslation) {
+        TLMarkPrefetchAttemptState(key, -1.0);
+        TLDiag(@"prefetch.skip.cached slot=%lu adamID=%lld title=«%@»",
+               (unsigned long)slot, adamID, TLClipString(title, 40));
+        return;
+    }
+
+    Class opClass = adamID > 0 ? NSClassFromString(@"MPStoreLyricsRequestOperation") : Nil;
+    if (adamID > 0 && opClass) {
+        id<TLStoreLyricsRequestOperationProtocol> op = [[opClass alloc] init];
+        if ([op isKindOfClass:[NSOperation class]] &&
+            [op respondsToSelector:@selector(setSongAdamID:)] &&
+            [op respondsToSelector:@selector(setResponseHandler:)]) {
+            [TLPrefetchStateLock lock];
+            [TLPrefetchInFlightKeys addObject:key];
+            [TLPrefetchStateLock unlock];
+
+            NSString *keyCopy = [key copy];
+            NSString *titleCopy = [title copy];
+            NSString *artistCopy = [artist copy];
+            NSString *albumCopy = [album copy];
+            NSString *adamIDString = [NSString stringWithFormat:@"%lld", adamID];
+            CFTimeInterval startedAt = CACurrentMediaTime();
+
+            [op setSongAdamID:adamID];
+            [op setResponseHandler:^(id<TLStoreLyricsResponseProtocol> response, NSError *error) {
+                CFTimeInterval elapsedMs = (CACurrentMediaTime() - startedAt) * 1000.0;
+                dispatch_async(TLPrefetchWorkQueue, ^{
+                    @autoreleasepool {
+                        [TLPrefetchStateLock lock];
+                        [TLPrefetchInFlightKeys removeObject:keyCopy];
+                        [TLPrefetchStateLock unlock];
+
+                        TLSettings *liveSettings = [TLSettings current];
+                        if (!liveSettings.enabled || !liveSettings.prefetchNextTrackLyrics) {
+                            return;
+                        }
+                        NSString *ttml = TLExtractTTMLFromLyricsResponse(response);
+                        if (ttml.length == 0) {
+                            TLMarkPrefetchAttemptState(keyCopy, error ? CACurrentMediaTime() : -1.0);
+                            TLDiag(@"prefetch.ttml.miss slot=%lu adamID=%lld ms=%.1f err=%ld title=«%@»",
+                                   (unsigned long)slot, adamID, elapsedMs,
+                                   (long)(error ? error.code : 0), TLClipString(titleCopy, 40));
+                            if (titleCopy.length > 0 &&
+                                ![TLTranslator hasCachedTranslationForArtist:artistCopy
+                                                                       title:titleCopy
+                                                                    duration:duration]) {
+                                [TLTranslator prefetchForArtist:artistCopy
+                                                          title:titleCopy
+                                                          album:albumCopy
+                                                   appleMusicID:adamIDString
+                                                       duration:duration
+                                                     completion:^(BOOL ready) {
+                                    TLDiag(@"prefetch.trans.ready slot=%lu fallback=1 ready=%d title=«%@»",
+                                           (unsigned long)slot, ready, TLClipString(titleCopy, 40));
+                                }];
+                            }
+                            return;
+                        }
+
+                        TLMarkPrefetchAttemptState(keyCopy, -1.0);
+                        TLHandlePrefetchedTTML(ttml, slot, adamID, titleCopy, artistCopy,
+                                               albumCopy, duration, elapsedMs, liveSettings);
+                    }
+                });
+            }];
+            [TLStoreLyricsOpQueue addOperation:(NSOperation *)op];
+            return;
+        }
+    }
+
+    // Local/non-catalog item fallback (no store adamID): warm translation cache from metadata.
+    TLMarkPrefetchAttemptState(key, -1.0);
+    if (title.length > 0 && !hasCachedTranslation) {
+        NSString *titleCopy = [title copy];
+        [TLTranslator prefetchForArtist:artist
+                                  title:title
+                                  album:album
+                           appleMusicID:nil
+                               duration:duration
+                             completion:^(BOOL ready) {
+            TLDiag(@"prefetch.trans.ready slot=%lu local=1 ready=%d title=«%@»",
+                   (unsigned long)slot, ready, TLClipString(titleCopy, 40));
+        }];
+    }
+}
+
+static AVQueuePlayer *TLSelectBestMusicQueuePlayer(NSArray<AVQueuePlayer *> *candidates,
+                                                   NSArray<AVPlayerItem *> **outItems) {
+    AVQueuePlayer *bestPlayer = nil;
+    NSArray<AVPlayerItem *> *bestItems = nil;
+    NSInteger bestScore = -1;
+
+    for (AVQueuePlayer *player in candidates) {
+        if (![player isKindOfClass:[AVQueuePlayer class]]) {
+            continue;
+        }
+        AVPlayerActionAtItemEnd actionAtEnd = AVPlayerActionAtItemEndPause;
+        NSArray<AVPlayerItem *> *items = nil;
+        float rate = 0;
+        @try {
+            actionAtEnd = player.actionAtItemEnd;
+            items = [player items];
+            rate = player.rate;
+        } @catch (NSException *exception) {
+            continue;
+        }
+        if (actionAtEnd != AVPlayerActionAtItemEndAdvance) {
+            continue;
+        }
+        if (TLPlayerIsReallyMuted(player)) {
+            continue;
+        }
+        if (items.count == 0) {
+            continue;
+        }
+        AVPlayerItem *firstItem = items[0];
+        if (TLPlayerItemHasVideo(firstItem)) {
+            continue;
+        }
+        [TLPrefetchStateLock lock];
+        BOOL hasMPItem = [TLPlayerItemMPItemMap objectForKey:firstItem] != nil;
+        [TLPrefetchStateLock unlock];
+        double audioDur = TLPlayerItemAudioDuration(firstItem);
+        if (!hasMPItem && audioDur <= 0) {
+            continue;
+        }
+        NSInteger score = (hasMPItem ? 10 : 1) + (rate > 0 ? 5 : 0);
+        if (score > bestScore) {
+            bestScore = score;
+            bestPlayer = player;
+            bestItems = items;
+        }
+    }
+    if (outItems) {
+        *outItems = bestItems;
+    }
+    return bestPlayer;
+}
+
+static void TLScheduleQueuePrefetchCheckWithDelay(NSString *trigger, NSTimeInterval delaySeconds);
+
+static void TLRunQueuePrefetchCheck(NSString *trigger) {
+    TLSettings *settings = [TLSettings current];
+    if (!settings.enabled || !settings.prefetchNextTrackLyrics) {
+        return;
+    }
+
+    [TLPrefetchStateLock lock];
+    NSMutableArray<AVQueuePlayer *> *candidates = [NSMutableArray array];
+    AVQueuePlayer *active = TLActiveMusicQueuePlayer;
+    if (active) {
+        [candidates addObject:active];
+    }
+    for (AVQueuePlayer *player in TLTrackedQueuePlayers) {
+        if (player && player != active) {
+            [candidates addObject:player];
+        }
+    }
+    [TLPrefetchStateLock unlock];
+
+    NSArray<AVPlayerItem *> *items = nil;
+    AVQueuePlayer *musicPlayer = TLSelectBestMusicQueuePlayer(candidates, &items);
+    if (!musicPlayer || items.count == 0) {
+        return;
+    }
+
+    [TLPrefetchStateLock lock];
+    TLActiveMusicQueuePlayer = musicPlayer;
+    [TLPrefetchStateLock unlock];
+
+    NSUInteger inspectCount = MIN(items.count, (NSUInteger)2);
+    NSMutableArray<NSDictionary *> *slotMetas = [NSMutableArray arrayWithCapacity:inspectCount];
+    BOOL needsRetry = NO;
+    NSMutableString *pointerSig = [NSMutableString stringWithFormat:@"%p|%lu", musicPlayer, (unsigned long)items.count];
+
+    for (NSUInteger i = 0; i < inspectCount; i++) {
+        AVPlayerItem *playerItem = items[i];
+        [pointerSig appendFormat:@"|%p", playerItem];
+        if (TLPlayerItemHasVideo(playerItem)) {
+            [slotMetas addObject:@{}];
+            continue;
+        }
+        [TLPrefetchStateLock lock];
+        id mpItem = [TLPlayerItemMPItemMap objectForKey:playerItem];
+        [TLPrefetchStateLock unlock];
+        if (!mpItem) {
+            needsRetry = YES;
+            [slotMetas addObject:@{}];
+            continue;
+        }
+        NSDictionary *meta = TLExtractTrackMetadata(mpItem, playerItem);
+        if ([meta[@"title"] length] == 0 && [meta[@"adamID"] longLongValue] <= 0) {
+            needsRetry = YES;
+        }
+        [slotMetas addObject:meta];
+    }
+
+    NSDictionary *meta0 = slotMetas.count > 0 ? slotMetas[0] : @{};
+    NSDictionary *meta1 = slotMetas.count > 1 ? slotMetas[1] : @{};
+    NSString *queueSig = [NSString stringWithFormat:@"%lu|%@|%lld|%@|%lld",
+                          (unsigned long)items.count,
+                          meta0[@"title"] ?: @"", [meta0[@"adamID"] longLongValue],
+                          meta1[@"title"] ?: @"", [meta1[@"adamID"] longLongValue]];
+
+    [TLPrefetchStateLock lock];
+    BOOL queueChanged = ![queueSig isEqualToString:TLLastLoggedQueueSignature ?: @""];
+    if (queueChanged) {
+        TLLastLoggedQueueSignature = queueSig;
+    }
+    BOOL shouldScheduleRetry = needsRetry && ![pointerSig isEqualToString:TLLastRetryQueueSignature ?: @""];
+    if (shouldScheduleRetry) {
+        TLLastRetryQueueSignature = [pointerSig copy];
+    } else if (!needsRetry) {
+        TLLastRetryQueueSignature = nil;
+    }
+    [TLPrefetchStateLock unlock];
+
+    if (queueChanged) {
+        TLDiag(@"prefetch.queue trigger=%@ count=%lu item0=«%@»(%lld) item1=«%@»(%lld)",
+               trigger ?: @"?",
+               (unsigned long)items.count,
+               TLClipString(meta0[@"title"], 32), [meta0[@"adamID"] longLongValue],
+               TLClipString(meta1[@"title"], 32), [meta1[@"adamID"] longLongValue]);
+    }
+
+    if (shouldScheduleRetry) {
+        TLScheduleQueuePrefetchCheckWithDelay(@"queue.retry", 0.35);
+    }
+
+    for (NSUInteger i = 0; i < slotMetas.count; i++) {
+        NSDictionary *meta = slotMetas[i];
+        if ([meta[@"title"] length] == 0 && [meta[@"adamID"] longLongValue] <= 0) {
+            continue;
+        }
+        TLPrefetchTrackMetadata(meta, i, settings);
+    }
+}
+
+static void TLScheduleQueuePrefetchCheckWithDelay(NSString *trigger, NSTimeInterval delaySeconds) {
+    TLEnsureQueuePrefetchState();
+    [TLPrefetchStateLock lock];
+    TLPrefetchTriggerReason = [trigger copy];
+    TLPrefetchPendingGeneration++;
+    uint64_t scheduledGeneration = TLPrefetchPendingGeneration;
+    [TLPrefetchStateLock unlock];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySeconds * NSEC_PER_SEC)),
+                   TLPrefetchWorkQueue, ^{
+        @autoreleasepool {
+            [TLPrefetchStateLock lock];
+            BOOL stale = (scheduledGeneration != TLPrefetchPendingGeneration);
+            NSString *reason = TLPrefetchTriggerReason ?: @"queue";
+            [TLPrefetchStateLock unlock];
+            if (!stale) {
+                TLRunQueuePrefetchCheck(reason);
+            }
+        }
+    });
+}
+
+static void TLScheduleQueuePrefetchCheck(NSString *trigger) {
+    TLScheduleQueuePrefetchCheckWithDelay(trigger, 0.08);
+}
+
+typedef id (*TLAVPlayerInitWithDispatchQueueIMP)(id __attribute__((ns_consumed)), SEL, id) __attribute__((ns_returns_retained));
+static TLAVPlayerInitWithDispatchQueueIMP TLOrigAVPlayerInitWithDispatchQueue = NULL;
+static id __attribute__((ns_returns_retained)) TLAVPlayerInitWithDispatchQueue(
+    id __attribute__((ns_consumed)) self, SEL _cmd, id queue) {
+    id result = TLOrigAVPlayerInitWithDispatchQueue
+        ? TLOrigAVPlayerInitWithDispatchQueue(self, _cmd, queue)
+        : self;
+    if ([result isKindOfClass:[AVQueuePlayer class]]) {
+        TLRegisterQueuePlayer((AVQueuePlayer *)result);
+        TLScheduleQueuePrefetchCheck(@"avplayer.initWithDispatchQueue");
+    }
+    return result;
+}
+
+static void TLHandleMPAVItemBoundPlayerItem(id mpItem, id playerItem, NSString *trigger) {
+    if (!mpItem || ![playerItem isKindOfClass:[AVPlayerItem class]]) {
+        return;
+    }
+    TLEnsureQueuePrefetchState();
+    [TLPrefetchStateLock lock];
+    [TLPlayerItemMPItemMap setObject:mpItem forKey:(AVPlayerItem *)playerItem];
+    TLLastRetryQueueSignature = nil;
+    [TLPrefetchStateLock unlock];
+    TLScheduleQueuePrefetchCheck(trigger);
+}
+
+static IMP TLOrigMPAVItemSetPlayerItem = NULL;
+static void TLMPAVItemSetPlayerItem(id self, SEL _cmd, id playerItem) {
+    if (TLOrigMPAVItemSetPlayerItem) {
+        ((void (*)(id, SEL, id))TLOrigMPAVItemSetPlayerItem)(self, _cmd, playerItem);
+    }
+    TLHandleMPAVItemBoundPlayerItem(self, playerItem, @"mpavitem.setPlayerItem");
+}
+
+static IMP TLOrigMPAVItemReplacePlayerItem = NULL;
+static void TLMPAVItemReplacePlayerItem(id self, SEL _cmd, id playerItem) {
+    if (TLOrigMPAVItemReplacePlayerItem) {
+        ((void (*)(id, SEL, id))TLOrigMPAVItemReplacePlayerItem)(self, _cmd, playerItem);
+    }
+    TLHandleMPAVItemBoundPlayerItem(self, playerItem, @"mpavitem.replacePlayerItem");
+}
+
+static IMP TLOrigMPAVItemAddObservations = NULL;
+static void TLMPAVItemAddObservations(id self, SEL _cmd, id playerItem) {
+    if (TLOrigMPAVItemAddObservations) {
+        ((void (*)(id, SEL, id))TLOrigMPAVItemAddObservations)(self, _cmd, playerItem);
+    }
+    TLHandleMPAVItemBoundPlayerItem(self, playerItem, @"mpavitem.addObservations");
+}
+
+static BOOL TLHookVoidOneArgMethod(Class cls, SEL selector, IMP replacement, IMP *outOrig) {
+    if (!cls || !selector || !replacement || !outOrig) {
+        return NO;
+    }
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) {
+        return NO;
+    }
+    char returnType[8] = {0};
+    method_getReturnType(method, returnType, sizeof(returnType));
+    if (returnType[0] != 'v') {
+        return NO;
+    }
+    MSHookMessageEx(cls, selector, replacement, outOrig);
+    return YES;
+}
+
+static void TLInstallQueuePrefetchHooks(void) {
+    TLEnsureQueuePrefetchState();
+    SEL initQueueSel = NSSelectorFromString(@"initWithDispatchQueue:");
+    Method initQueueMethod = class_getInstanceMethod([AVPlayer class], initQueueSel);
+    BOOL hookedInitQueue = NO;
+    if (initQueueMethod && method_getNumberOfArguments(initQueueMethod) == 3) {
+        char returnType[8] = {0};
+        method_getReturnType(initQueueMethod, returnType, sizeof(returnType));
+        if (returnType[0] == '@') {
+            MSHookMessageEx([AVPlayer class], initQueueSel,
+                            (IMP)TLAVPlayerInitWithDispatchQueue,
+                            (IMP *)&TLOrigAVPlayerInitWithDispatchQueue);
+            hookedInitQueue = YES;
+        }
+    }
+
+    Class mpavItemClass = NSClassFromString(@"MPAVItem");
+    BOOL hookedSet = TLHookVoidOneArgMethod(
+        mpavItemClass, NSSelectorFromString(@"setPlayerItem:"),
+        (IMP)TLMPAVItemSetPlayerItem, &TLOrigMPAVItemSetPlayerItem);
+    BOOL hookedReplace = TLHookVoidOneArgMethod(
+        mpavItemClass, NSSelectorFromString(@"replacePlayerItemWithPlayerItem:"),
+        (IMP)TLMPAVItemReplacePlayerItem, &TLOrigMPAVItemReplacePlayerItem);
+    BOOL hookedObs = TLHookVoidOneArgMethod(
+        mpavItemClass, NSSelectorFromString(@"_addObservationsForAVPlayerItem:"),
+        (IMP)TLMPAVItemAddObservations, &TLOrigMPAVItemAddObservations);
+    TLDiag(@"prefetch.hooks initQueue=%d mpavitem=%d set=%d replace=%d obs=%d",
+           hookedInitQueue, mpavItemClass != Nil, hookedSet, hookedReplace, hookedObs);
 }
 
 static NSArray *TLAlbumSongsFromSong(id song) {
@@ -3545,6 +5454,42 @@ static BOOL TLViewIsLyricsLabel(UILabel *label) {
     return NO;
 }
 
+static void TLLogLabelStyleCapture(UILabel *label, NSString *op,
+                                     NSString *plainText,
+                                     NSAttributedString *attrText) {
+    if (!TLDebugLoggingCached() || !TLViewIsLyricsLabel(label)) {
+        return;
+    }
+    NSString *superName = label.superview ? NSStringFromClass([label.superview class]) : @"-";
+    NSString *fontDesc = TLFormatFontForDiag(label.font);
+    NSString *contentStr = attrText ? (attrText.string ?: @"") : (plainText ?: @"");
+    NSString *runs = attrText ? TLFormatAttributedRunsForDiag(attrText, 8) : @"";
+    NSString *dedupKey = [NSString stringWithFormat:@"%@:%@:%@:%lu:%lu",
+                          op, superName, fontDesc,
+                          (unsigned long)contentStr.hash,
+                          (unsigned long)runs.hash];
+    NSLock *lock = TLStyleCaptureLock();
+    [lock lock];
+    if (TLStyleCaptureLabelCount >= 40 ||
+        [TLStyleCaptureLabelKeys() containsObject:dedupKey]) {
+        [lock unlock];
+        return;
+    }
+    [TLStyleCaptureLabelKeys() addObject:dedupKey];
+    TLStyleCaptureLabelCount++;
+    unsigned long sampleIdx = TLStyleCaptureLabelCount;
+    [lock unlock];
+
+    if (attrText) {
+        TLDiag(@"diag.style.label#%lu op=%@ super=%@ font=%@ alpha=%.2f lines=%ld runs=[%@]",
+               sampleIdx, op, superName, fontDesc, label.alpha, (long)label.numberOfLines, runs);
+    } else {
+        TLDiag(@"diag.style.label#%lu op=%@ super=%@ font=%@ color=%@ alpha=%.2f lines=%ld text=«%@»",
+               sampleIdx, op, superName, fontDesc, TLFormatColorForDiag(label.textColor),
+               label.alpha, (long)label.numberOfLines, TLEscapeSingleLineForDiag(contentStr, 80));
+    }
+}
+
 static IMP TLOrigLabelSetText = NULL;
 static void TLLabelSetText(UILabel *self, SEL _cmd, NSString *text) {
     if (!TLDiagMinimal && TLViewIsLyricsLabel(self)) {
@@ -3555,6 +5500,7 @@ static void TLLabelSetText(UILabel *self, SEL _cmd, NSString *text) {
     if (TLOrigLabelSetText) {
         ((void (*)(id, SEL, NSString *))TLOrigLabelSetText)(self, _cmd, text);
     }
+    TLLogLabelStyleCapture(self, @"setText", text, nil);
 }
 
 static IMP TLOrigLabelSetAttributedText = NULL;
@@ -3569,6 +5515,7 @@ static void TLLabelSetAttributedText(UILabel *self, SEL _cmd,
         ((void (*)(id, SEL, NSAttributedString *))TLOrigLabelSetAttributedText)(
             self, _cmd, text);
     }
+    TLLogLabelStyleCapture(self, @"setAttr", nil, text);
 }
 
 /// Credit/metadata lines such as "创作者：Night to Lie" are appended to the
@@ -3836,6 +5783,8 @@ static void TLInstallStaticLyricsHooks(void) {
     // Diagnostic only: observe the final background string without changing it.
     TLInstallFramesetterHook();
     TLInstallStaticLyricsHooks();
+    TLInstallQueuePrefetchHooks();
+    TLInstallParserDiagnosticHooks();
 
     // Remove stale dumps from a previous Music session so the Settings panel
     // never shows logs that were not produced by this process.
@@ -3844,12 +5793,14 @@ static void TLInstallStaticLyricsHooks(void) {
     }
     TLClearHostPrefsSnapshot();
 
-    // Load marker: lets the Settings panel distinguish "tweak never loaded"
-    // from "loaded, but setTTML: has not been called yet".
-    NSString *loadMarker = [NSString stringWithFormat:
-        @"# TransLyric Enhanced debug log\n# seq: %.3f\n# loaded: %@\n# last_hook: (none)\n# entries: 0\n\n[TransLyricEnhanced] tweak loaded; waiting for MPModelLyrics setTTML:",
-        [[NSDate date] timeIntervalSince1970], [NSDate date]];
-    TLWriteSnapshotToHostPrefs(loadMarker);
+    if (TLLoggingEnabled()) {
+        // Load marker: lets the Settings panel distinguish "tweak never loaded"
+        // from "loaded, but setTTML: has not been called yet".
+        NSString *loadMarker = [NSString stringWithFormat:
+            @"# TransLyric Enhanced debug log\n# seq: %.3f\n# loaded: %@\n# last_hook: (none)\n# entries: 0\n\n[TransLyricEnhanced] tweak loaded; waiting for MPModelLyrics setTTML:",
+            [[NSDate date] timeIntervalSince1970], [NSDate date]];
+        TLWriteSnapshotToHostPrefs(loadMarker);
+    }
 
     TLDumpLyricClasses();
 
@@ -3867,6 +5818,9 @@ static void TLInstallStaticLyricsHooks(void) {
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(center, NULL, TLCacheClearCallback,
                                     (__bridge CFStringRef)TLTranslationCacheClearNotification,
+                                    NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(center, NULL, TLTrackCacheUpdatedCallback,
+                                    (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
                                     NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 
     TLDiag(@"translation cache=%@", TLTranslationCacheDirectory());

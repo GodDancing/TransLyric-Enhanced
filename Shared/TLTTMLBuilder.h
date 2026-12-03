@@ -56,6 +56,18 @@ NS_ASSUME_NONNULL_BEGIN
                                  appleMusicID:(nullable NSString *)appleMusicID
                                       duration:(double)duration;
 
+/// Warms the replacement TTML memory/disk cache in the background without
+/// modifying active-playback diagnostics or thread-local builder state.
++ (void)prefetchReplacementForTTML:(NSString *)ttml
+                            artist:(nullable NSString *)artist
+                             title:(nullable NSString *)title
+                             album:(nullable NSString *)album
+                      appleMusicID:(nullable NSString *)appleMusicID
+                          duration:(double)duration;
+
+/// Evicts all in-memory replacement TTML caches and active flight entries.
++ (void)clearMemoryCache;
+
 @end
 
 NS_ASSUME_NONNULL_END

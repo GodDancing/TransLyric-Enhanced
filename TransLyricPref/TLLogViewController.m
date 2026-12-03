@@ -12,14 +12,6 @@
 
 @implementation TLLogViewController
 
-- (instancetype)initForContentSize:(CGSize)size {
-    self = [super initForContentSize:size];
-    if (self) {
-        self.title = @"调试日志";
-    }
-    return self;
-}
-
 - (void)loadView {
     self.view = [[UIView alloc] initWithFrame:CGRectZero];
 

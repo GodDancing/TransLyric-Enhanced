@@ -23,12 +23,14 @@ extern NSString * const TLKeyInjectionStrategy;
 extern NSString * const TLKeyTranslationStyle;
 extern NSString * const TLKeyTranslationType;
 extern NSString * const TLKeyBackgroundStyle;
+extern NSString * const TLKeyLineTranslationStyle;
 extern NSString * const TLKeyNativeInjection;
 extern NSString * const TLKeyNativeMode;
 extern NSString * const TLKeyViewLayerTranslation;
 extern NSString * const TLKeyTranslationSource;
 extern NSString * const TLKeyTTMLSource;
 extern NSString * const TLKeyPreloadUpcoming;
+extern NSString * const TLKeyPrefetchNextTrackLyrics;
 extern NSString * const TLKeyReplaceLowQualityLyrics;
 
 // Injection modes.
@@ -46,6 +48,10 @@ extern NSString * const TLStylePlain;
 extern NSString * const TLStyleSmall;
 extern NSString * const TLStyleGray;
 extern NSString * const TLStyleBackground;
+
+extern NSString * const TLLineStyleOff;
+extern NSString * const TLLineStyleWordBGLine;
+extern NSString * const TLLineStyleWordBG;
 
 extern NSString * const TLTypeSubtitle;
 extern NSString * const TLTypeReplacement;
@@ -76,6 +82,7 @@ BOOL TLClearLogFiles(void);
 // agree on the same path.
 extern NSString * const TLTranslationCacheClearNotification;
 extern NSString * const TLTranslationCacheClearDoneNotification;
+extern NSString * const TLTrackCacheUpdatedNotification;
 NSArray<NSString *> *TLTranslationCacheCandidateDirectories(void);
 NSString * _Nullable TLTranslationCacheDirectory(void);
 unsigned long long TLTranslationCacheSizeBytes(void);
@@ -85,6 +92,8 @@ BOOL TLClearTranslationCache(void);
 /// Shared preference plist path, resolved through roothide's jbroot().
 NSString *TLPreferencesPath(void);
 BOOL TLPreferenceBool(NSString *key, BOOL fallback);
+BOOL TLLoggingEnabled(void);
+void TLInvalidateLoggingEnabledCache(void);
 
 // Persistent preload diagnostics. Unlike the in-memory ring buffer, this
 // file survives Music restarts and is capped at 1 MB (trimmed to 512 KB).

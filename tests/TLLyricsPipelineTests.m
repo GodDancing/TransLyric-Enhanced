@@ -2,14 +2,17 @@
 #import <objc/runtime.h>
 // Include implementations to exercise the actual ranking and cache paths,
 // while intercepting all HTTP requests with deterministic provider responses.
+#import "../Shared/TLSongCacheManager.m"
 #import "../Shared/TLTTMLBuilder.m"
 #import "../Shared/TLTranslator.m"
 
 NSString * const TLKeyTTMLSource = @"TTMLSource";
 NSString * const TLKeyTranslationSource = @"TranslationSource";
+NSString * const TLTrackCacheUpdatedNotification = @"com.goddancing.translyric.cache.updated";
 static NSString *TestDirectory;
 NSString *TLPreferencesPath(void) { return [TestDirectory stringByAppendingPathComponent:@"prefs.plist"]; }
 NSString *TLTranslationCacheDirectory(void) { return TestDirectory; }
+BOOL TLLoggingEnabled(void) { return YES; }
 void TLMatchTrace(NSString *format, ...) {}
 void TLAppendPreloadLog(NSString *message) {}
 NSString *TLAppleLyricsAuthorizationToken(void) { return @"Bearer test-only"; }
@@ -23,9 +26,17 @@ NSDictionary *TLAppleLyricsSessionDiagnostics(void) { return @{}; }
 - (NSString *)snapshot { return @""; }
 - (NSString *)writeSnapshotToFileWithError:(NSError **)error { return nil; }
 @end
+static NSMutableDictionary<NSString *, NSDictionary *> *TestIdentityByID;
+static NSMutableDictionary<NSString *, NSDictionary *> *TestIdentityByArtist;
 @implementation TLTrackIdentityResolver
-+ (NSDictionary *)identityForAppleMusicID:(NSString *)identifier timeout:(NSTimeInterval)timeout { return nil; }
-+ (NSDictionary *)identityForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album duration:(double)duration timeout:(NSTimeInterval)timeout { return nil; }
++ (NSDictionary *)identityForAppleMusicID:(NSString *)identifier timeout:(NSTimeInterval)timeout {
+    return identifier.length ? TestIdentityByID[identifier] : nil;
+}
++ (NSDictionary *)identityForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album duration:(double)duration timeout:(NSTimeInterval)timeout {
+    if (title.length == 0 && artist.length == 0) return nil;
+    NSString *key = [NSString stringWithFormat:@"%@|%@", artist ?: @"", title ?: @""];
+    return TestIdentityByArtist[key];
+}
 + (NSDictionary *)catalogIdentityForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album duration:(double)duration timeout:(NSTimeInterval)timeout { return nil; }
 @end
 @implementation TLAlbumResolver
@@ -36,6 +47,7 @@ NSDictionary *TLAppleLyricsSessionDiagnostics(void) { return @{}; }
 
 static NSString *WordTTML, *LineTTML, *OriginalLRC, *TranslationLRC, *YRC;
 static NSUInteger OfficialRequests;
+static NSUInteger NoTTMLRequests;
 static dispatch_semaphore_t OfficialFinished;
 static BOOL WrongTranslationOriginal;
 static NSTimeInterval OfficialDelay = 1.2;
@@ -43,6 +55,28 @@ static NSTimeInterval OfficialDelay = 1.2;
 @interface PipelineProtocol : NSURLProtocol
 @property(atomic) BOOL stopped;
 @end
+static NSString *TestRequestBodyString(NSURLRequest *request) {
+    if (request.HTTPBody.length > 0) {
+        return [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding] ?: @"";
+    }
+    NSInputStream *stream = request.HTTPBodyStream;
+    if (!stream) {
+        return @"";
+    }
+    [stream open];
+    NSMutableData *data = [NSMutableData data];
+    uint8_t buffer[1024];
+    while ([stream hasBytesAvailable]) {
+        NSInteger read = [stream read:buffer maxLength:sizeof(buffer)];
+        if (read <= 0) {
+            break;
+        }
+        [data appendBytes:buffer length:(NSUInteger)read];
+    }
+    [stream close];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+}
+
 @implementation PipelineProtocol
 + (BOOL)canInitWithRequest:(NSURLRequest *)request { return YES; }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
@@ -51,19 +85,72 @@ static NSTimeInterval OfficialDelay = 1.2;
     NSDictionary *reply = @{};
     NSTimeInterval delay = 0.01;
     BOOL official = [url.path hasSuffix:@"/syllable-lyrics"];
-    if (official) {
+    NSString *bodyString = TestRequestBodyString(self.request);
+    NSString *rawQuery = [NSString stringWithFormat:@"%@ %@", url.query ?: @"", bodyString ?: @""];
+    NSString *queryString = [rawQuery stringByRemovingPercentEncoding] ?: rawQuery;
+    if ([url.path containsString:@"/songs/999000111/"] || [queryString containsString:@"NoTTML"]) {
+        @synchronized (PipelineProtocol.class) { NoTTMLRequests++; }
+        if (official) {
+            delay = 0.7;
+        }
+    } else if (official) {
         @synchronized (PipelineProtocol.class) { OfficialRequests++; }
         reply = @{@"data":@[@{@"attributes":@{@"ttml":WordTTML}}]};
         delay = OfficialDelay;
     } else if ([url.path containsString:@"cloudsearch"] || [url.path containsString:@"search/get"]) {
-        // First candidate has line timing only; the second has genuine YRC.
-        reply = @{@"result":@{@"songs":@[
-            @{@"id":@101, @"name":@"Fixture Song", @"ar":@[@{@"name":@"Fixture Artist"}], @"dt":@30000},
-            @{@"id":@102, @"name":@"Fixture Song", @"ar":@[@{@"name":@"Fixture Artist"}], @"dt":@30000}]}};
+        if ([queryString containsString:@"Prefetch"]) {
+            reply = @{@"result":@{@"songs":@[
+                @{@"id":@102, @"name":@"Prefetch Song", @"ar":@[@{@"name":@"Fixture Artist"}], @"dt":@30000}]}};
+        } else if ([queryString containsString:@"心臓"] || [queryString containsString:@"だれかの心臓"]) {
+            reply = @{@"result":@{@"songs":@[
+                @{@"id":@201, @"name":@"だれかの心臓になれたなら (Cover)", @"ar":@[@{@"name":@"MyGO!!!!!"}], @"dt":@234760}]}};
+        } else if ([queryString containsString:@"羅永線"]) {
+            reply = @{@"result":@{@"songs":@[
+                @{@"id":@202, @"name":@"羅永線", @"ar":@[@{@"name":@"MyGO!!!!!"}], @"dt":@233640}]}};
+        } else if ([queryString containsString:@"闇に溶けてく"]) {
+            reply = @{@"result":@{@"songs":@[
+                @{@"id":@203, @"name":@"闇に溶けてく", @"ar":@[@{@"name":@"トゲナシトゲアリ"}], @"dt":@161773}]}};
+        } else if ([queryString containsString:@"ETERNAL FLAME"] || [queryString containsString:@"空の箱"]) {
+            reply = @{@"result":@{@"songs":@[
+                @{@"id":@204, @"name":@"ETERNAL FLAME 〜空の箱〜", @"ar":@[@{@"name":@"ダイヤモンドダスト"}], @"dt":@204640}]}};
+        } else if ([queryString containsString:@"Heart"] || [queryString containsString:@"melt into the dark"]) {
+            reply = @{@"result":@{@"songs":@[]}};
+        } else {
+            // First candidate has line timing only; the second has genuine YRC.
+            reply = @{@"result":@{@"songs":@[
+                @{@"id":@101, @"name":@"Fixture Song", @"ar":@[@{@"name":@"Fixture Artist"}], @"dt":@30000},
+                @{@"id":@102, @"name":@"Fixture Song", @"ar":@[@{@"name":@"Fixture Artist"}], @"dt":@30000}]}};
+        }
     } else if ([url.path containsString:@"song/lyric"]) {
         BOOL first = [url.query containsString:@"id=101"];
-        reply = @{@"lrc":@{@"lyric":WrongTranslationOriginal ? @"[00:01.00]Wrong lyrics here\n[00:05.00]Wrong second line\n[00:10.00]Wrong third line\n[00:15.00]Wrong fourth line" : OriginalLRC},
-            @"tlyric":@{@"lyric":TranslationLRC}, @"yrc":@{@"lyric":first ? @"" : YRC}};
+        if ([url.query containsString:@"id=204"]) {
+            NSMutableString *lrc = [NSMutableString string], *trans = [NSMutableString string], *yrc = [NSMutableString string];
+            for (int i = 0; i < 6; i++) {
+                int t = 1 + i * 4;
+                if (WrongTranslationOriginal) {
+                    [lrc appendFormat:@"[00:%02d.00]Wrong lyrics %d\n", t, i];
+                    [yrc appendFormat:@"[%d,3000](%d,1000,0)Wrong (%d,2000,0)lyrics %d\n", t*1000, t*1000, (t+1)*1000, i];
+                } else {
+                    [lrc appendFormat:@"[00:%02d.00]Original line %d\n", t, i];
+                    [yrc appendFormat:@"[%d,3000](%d,1000,0)Original (%d,2000,0)line %d\n", t*1000, t*1000, (t+1)*1000, i];
+                }
+                [trans appendFormat:@"[00:%02d.00]译文第%d行\n", t, i];
+            }
+            reply = @{@"lrc":@{@"lyric":lrc}, @"tlyric":@{@"lyric":trans}, @"yrc":@{@"lyric":yrc}};
+        } else if ([url.query containsString:@"id=201"] || [url.query containsString:@"id=202"] ||
+            [url.query containsString:@"id=203"]) {
+            NSMutableString *lrc = [NSMutableString string], *trans = [NSMutableString string], *yrc = [NSMutableString string];
+            for (int i = 0; i < 6; i++) {
+                int t = 1 + i * 4;
+                [lrc appendFormat:@"[00:%02d.00]Original line %d\n", t, i];
+                [trans appendFormat:@"[00:%02d.00]译文第%d行\n", t, i];
+                [yrc appendFormat:@"[%d,3000](%d,1000,0)Orig (%d,2000,0)line%d\n", t*1000, t*1000, (t+1)*1000, i];
+            }
+            reply = @{@"lrc":@{@"lyric":lrc}, @"tlyric":@{@"lyric":trans}, @"yrc":@{@"lyric":yrc}};
+        } else {
+            reply = @{@"lrc":@{@"lyric":WrongTranslationOriginal ? @"[00:01.00]Wrong lyrics here\n[00:05.00]Wrong second line\n[00:10.00]Wrong third line\n[00:15.00]Wrong fourth line" : OriginalLRC},
+                @"tlyric":@{@"lyric":TranslationLRC}, @"yrc":@{@"lyric":first ? @"" : YRC}};
+        }
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
@@ -210,6 +297,268 @@ static void TestDiagnostics(void) {
     NSLog(@"PASS diagnostics: concurrent songs, actual providers, missing versus conflicting playback IDs");
 }
 
+static void TestPrefetchIsolation(void) {
+    NSDictionary *activeSong = @{@"artist":@"Artist B",@"title":@"Song B",@"appleMusicID":@"654321",@"duration":@30};
+    [TLTTMLBuilder clearLastWordTimingProvider];
+    [TLTTMLBuilder recordOriginalTTML:WordTTML];
+    [TLTTMLBuilder beginPlaybackMetadata:activeSong];
+    TLBSetLastWordTimingProvider(@"apple");
+    [TLTTMLBuilder recordTranslationProvider:@"apple" state:@"ready"];
+    [TLTTMLBuilder recordFinalTTML:WordTTML];
+
+    [TLTTMLBuilder prefetchReplacementForTTML:LineTTML
+                                       artist:@"Fixture Artist"
+                                        title:@"Prefetch Song"
+                                        album:@"Prefetch Album"
+                                 appleMusicID:@"987654321"
+                                     duration:30];
+
+    NSCAssert([[TLTTMLBuilder ttmlDiagnostics][@"title"] isEqual:@"Song B"],
+              @"prefetch must not overwrite active song diagnostics");
+    NSCAssert([[TLTTMLBuilder lastWordTimingProvider] isEqual:@"apple"],
+              @"prefetch must not overwrite thread-local word timing provider");
+
+    NSString *cacheKey = TLBCacheKey(@"Fixture Artist", @"Prefetch Song", @"Prefetch Album", @"987654321", 30);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+    while (!TLBCachedTTML(cacheKey) && deadline.timeIntervalSinceNow > 0) {
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    NSCAssert(TLBCachedTTML(cacheKey).length > 0, @"prefetch must populate builder cache in background");
+    NSCAssert([[TLTTMLBuilder ttmlDiagnostics][@"title"] isEqual:@"Song B"],
+              @"completed prefetch must still keep active song diagnostics isolated");
+
+    NSDate *start = [NSDate date];
+    NSString *cached = [TLTTMLBuilder replacementTTMLForTTML:LineTTML
+                                                      artist:@"Fixture Artist"
+                                                       title:@"Prefetch Song"
+                                                       album:@"Prefetch Album"
+                                                appleMusicID:@"987654321"
+                                                    duration:30];
+    NSCAssert(cached.length > 0 && -start.timeIntervalSinceNow < 0.1,
+              @"replacement after prefetch must hit cache immediately");
+    NSCAssert([[TLTTMLBuilder currentReplacementInfo][@"cached"] boolValue],
+              @"replacement after prefetch must report cached=YES");
+    NSLog(@"PASS prefetch isolation: active song preserved, background cache populated");
+}
+
+static void TestPerSongCacheAndOverride(void) {
+    NSArray<TLSongCacheEntry *> *initial = [TLSongCacheManager loadAllCachedSongs];
+    TLSongCacheEntry *fixtureEntry = nil;
+    for (TLSongCacheEntry *entry in initial) {
+        if ([entry.title isEqualToString:@"Fixture Song"]) {
+            fixtureEntry = entry;
+            break;
+        }
+    }
+    if (!fixtureEntry) {
+        NSArray<TLTLyricLine *> *lines = TLParseLRC(OriginalLRC);
+        TLWriteDisk(TLCacheKey(@"Fixture Artist", @"Fixture Song", 30), lines, @"Fixture Artist", @"Fixture Song", 30, @"netease");
+        TLWriteDisk(TLDurationlessKey(@"Fixture Artist", @"Fixture Song"), lines, @"Fixture Artist", @"Fixture Song", 30, @"netease");
+        initial = [TLSongCacheManager loadAllCachedSongs];
+        for (TLSongCacheEntry *entry in initial) {
+            if ([entry.title isEqualToString:@"Fixture Song"]) {
+                fixtureEntry = entry;
+                break;
+            }
+        }
+    }
+    NSCAssert(fixtureEntry != nil && fixtureEntry.totalBytes > 0 && fixtureEntry.fileCount >= 1,
+              @"cached song entry deduplicated with file metadata");
+    NSUInteger matchCount = 0;
+    for (TLSongCacheEntry *entry in initial) {
+        if ([entry.title isEqualToString:@"Fixture Song"]) {
+            matchCount++;
+        }
+    }
+    NSCAssert(matchCount == 1, @"duration and durationless files merge into a single song entry");
+
+    NSArray<TLTLyricLine *> *otherLines = TLParseLRC(OriginalLRC);
+    TLWriteDisk(TLCacheKey(@"Other Artist", @"Other Song", 40), otherLines, @"Other Artist", @"Other Song", 40, @"netease");
+
+    NSCAssert([TLSongCacheManager setTranslationSourceOverride:@"qq"
+                                                   forArtist:@"Fixture Artist"
+                                                       title:@"Fixture Song"
+                                                    duration:30],
+              @"per-song override persisted");
+    NSCAssert([[TLEffectiveTranslationSource(@"Fixture Artist", @"Fixture Song") description] isEqual:@"qq"],
+              @"per-song override takes effect for target song");
+    NSCAssert([[TLEffectiveTranslationSource(@"Other Artist", @"Other Song") description] isEqual:@"netease"],
+              @"other songs keep global translation source");
+
+    NSArray<TLSongCacheEntry *> *afterOverride = [TLSongCacheManager loadAllCachedSongs];
+    TLSongCacheEntry *updatedFixture = nil;
+    TLSongCacheEntry *otherEntry = nil;
+    for (TLSongCacheEntry *entry in afterOverride) {
+        if ([entry.title isEqualToString:@"Fixture Song"]) updatedFixture = entry;
+        if ([entry.title isEqualToString:@"Other Song"]) otherEntry = entry;
+    }
+    NSCAssert(updatedFixture && [updatedFixture.overrideSource isEqual:@"qq"] && updatedFixture.fileCount == 0,
+              @"overridden song retains entry with cleared stale cache files");
+    NSCAssert(otherEntry && otherEntry.fileCount >= 1,
+              @"clearing/overriding one song leaves other cached songs intact");
+
+    [TLSongCacheManager clearCacheForArtist:@"Other Artist" title:@"Other Song" filePaths:otherEntry.filePaths];
+    for (TLSongCacheEntry *entry in [TLSongCacheManager loadAllCachedSongs]) {
+        NSCAssert(![entry.title isEqualToString:@"Other Song"] || entry.fileCount == 0,
+                  @"clearCacheForArtist removes target song files");
+    }
+    [TLSongCacheManager setTranslationSourceOverride:nil forArtist:@"Fixture Artist" title:@"Fixture Song" duration:30];
+    [TLTranslator clearMemoryCache];
+    [TLTTMLBuilder clearMemoryCache];
+    NSLog(@"PASS per-song cache manager: deduplication, single-track override, isolated clear");
+}
+
+static void TestXMLEscapingAndCacheHealing(void) {
+    TLBWord *w1 = [[TLBWord alloc] init];
+    w1.start = 1.0; w1.end = 2.0; w1.text = @"Rock &nbsp; ";
+    TLBWord *w2 = [[TLBWord alloc] init];
+    w2.start = 2.0; w2.end = 3.5; w2.text = @"& <Roll>\x01";
+    TLBLine *l1 = [[TLBLine alloc] init];
+    l1.start = 1.0; l1.end = 3.5; l1.words = @[w1, w2]; l1.text = @"Rock &nbsp; & <Roll>";
+    TLBLine *l2 = [[TLBLine alloc] init];
+    l2.start = 5.0; l2.end = 7.0; l2.words = @[]; l2.text = @"Plain &nbsp; & <tag>\x02";
+
+    NSString *ttml = TLBBuildTTML(@[l1, l2], @"ja", 10.0);
+    NSCAssert(ttml.length > 0, @"TLBBuildTTML generated TTML");
+    NSXMLParser *parser = [[NSXMLParser alloc] initWithData:[ttml dataUsingEncoding:NSUTF8StringEncoding]];
+    NSCAssert([parser parse] && parser.parserError == nil,
+              @"TLBBuildTTML output must pass strict NSXMLParser (err=%@)", parser.parserError);
+    NSCAssert(![ttml containsString:@"\x01"] && ![ttml containsString:@"\x02"],
+              @"TLBBuildTTML must strip illegal XML control chars");
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:ttml options:0 error:NULL];
+    NSArray *pNodes = [doc nodesForXPath:@"//*[local-name()='body']//*[local-name()='p']" error:NULL];
+    NSCAssert(pNodes.count == 2, @"2 paragraphs parsed");
+    NSCAssert([[pNodes[0] stringValue] isEqual:@"Rock &nbsp; & <Roll>"],
+              @"decoded word line preserves literal &nbsp; & <Roll> (got %@)", [pNodes[0] stringValue]);
+    NSCAssert([[pNodes[1] stringValue] isEqual:@"Plain &nbsp; & <tag>"],
+              @"decoded plain line preserves literal entities (got %@)", [pNodes[1] stringValue]);
+
+    NSString *corruptKey = @"corrupt-entity-cache-key";
+    NSString *corruptTTML = @"<tt xmlns='http://www.w3.org/ns/ttml'><body><div><p begin='1' end='2'>&nbsp;</p></div></body></tt>";
+    TLBStoreTTML(corruptKey, corruptTTML);
+    [TLTTMLBuilder clearMemoryCache];
+    NSCAssert(TLBCachedTTML(corruptKey) == nil, @"corrupt disk cache with undeclared &nbsp; must be rejected");
+    NSLog(@"PASS TLBBuildTTML XML escaping, control-char stripping, and corrupt cache self-healing");
+}
+
+static void TestPlaylistRegressions(void) {
+    // 1. Same-artist (Cover) target matches official candidate without (Cover) tag.
+    NSDictionary *coverCand = @{@"id":@"002M9jE41jNtHa", @"title":@"ノンブレス・オブリージュ (Non-breath oblige)", @"artist":@"MyGO!!!!!", @"duration":@207.0};
+    NSArray *matchedCover = TLBRankCandidates(@[coverCand], @"ノンブレス・オブリージュ (Cover)", @"MyGO!!!!!", 207.25);
+    NSCAssert(matchedCover.count == 1, @"same-artist (Cover) target accepts (Non-breath oblige) candidate");
+
+    // Different artist cover must still be rejected.
+    NSDictionary *otherCover = @{@"id":@"1", @"title":@"だれかの心臓になれたなら", @"artist":@"まふまふ", @"duration":@234.0};
+    NSCAssert(TLBRankCandidates(@[otherCover], @"だれかの心臓になれたなら (Cover)", @"MyGO!!!!!", 234.8).count == 0,
+              @"different artist missing (Cover) remains rejected");
+
+    // Reverse: non-cover target must still reject (Cover) candidate even by same artist.
+    NSDictionary *candWithCover = @{@"id":@"2", @"title":@"春日影 (Cover)", @"artist":@"MyGO!!!!!", @"duration":@256.0};
+    NSCAssert(TLBRankCandidates(@[candWithCover], @"春日影", @"MyGO!!!!!", 256.0).count == 0,
+              @"non-cover target still rejects (Cover) candidate");
+
+    // 2. Preserve Japanese title when appleMusicID resolves to English localized US storefront,
+    // and adopt authoritative catalog duration over TTML-inferred shorter duration.
+    TestIdentityByID = [NSMutableDictionary dictionary];
+    TestIdentityByID[@"1801099792"] = @{
+        @"appleMusicID":@"1801099792",
+        @"storefront":@"us",
+        @"title":@"I Want to be Your Heart (Cover)",
+        @"artist":@"MyGO!!!!!",
+        @"album":@"Single",
+        @"durationMs":@234760,
+    };
+    TestIdentityByID[@"6784529615"] = @{
+        @"appleMusicID":@"6784529615",
+        @"storefront":@"jp",
+        @"title":@"羅永線",
+        @"artist":@"MyGO!!!!!",
+        @"album":@"致並跡",
+        @"durationMs":@233640,
+    };
+
+    [TLTranslator registerReferenceTTML:LineTTML artist:@"MyGO!!!!!" title:@"だれかの心臓になれたなら (Cover)"];
+    NSArray *heartLines = TLFetchTranslations(@"MyGO!!!!!", @"だれかの心臓になれたなら (Cover)", @"Single", @"1801099792", 228.597);
+    NSCAssert(TLHasAnyTranslation(heartLines),
+              @"Japanese title preserved & catalog duration adopted when US storefront returns English title");
+
+    NSString *wordProvider = nil;
+    NSString *wordKind = nil;
+    NSArray *referenceEvidence = [TLTTML originalLineEvidenceInTTML:LineTTML];
+    NSArray<TLBLine *> *builtLines = TLBFetchProviderLines(@"MyGO!!!!!", @"羅永線", @"致並跡", @"6784529615", 228.597, NO, @"netease", referenceEvidence, &wordProvider, &wordKind);
+    NSCAssert(TLBHasWords(builtLines),
+              @"builder adopts authoritative 233.640s catalog duration over 228.597s TTML-inferred duration");
+
+    // 3. Cross-language duration-bridge & catalog duration protection when JP bridge returns studio edition length.
+    NSDictionary *meltBridgeCand = @{@"id":@"001dSwcS2iirOH", @"title":@"闇に溶けてく", @"artist":@"トゲナシトゲアリ (TOGENASHI TOGEARI)", @"duration":@161.0};
+    NSArray *meltMatched = TLBRankCandidates(@[meltBridgeCand], @"melt into the dark", @"TOGENASHI TOGEARI", 161.8);
+    NSCAssert(meltMatched.count == 1,
+              @"English title matches Japanese track via duration-bridge when true duration 161.8s is known");
+
+    TestIdentityByID[@"1781751501"] = @{
+        @"appleMusicID":@"1781751501",
+        @"storefront":@"cn",
+        @"title":@"melt into the dark",
+        @"artist":@"TOGENASHI TOGEARI",
+        @"album":@"2024 “凛音の理” 上海演唱会特别版",
+        @"durationMs":@161773,
+    };
+    TestIdentityByArtist = [NSMutableDictionary dictionary];
+    TestIdentityByArtist[@"TOGENASHI TOGEARI|melt into the dark"] = @{
+        @"appleMusicID":@"1763003796",
+        @"storefront":@"jp",
+        @"title":@"闇に溶けてく",
+        @"artist":@"トゲナシトゲアリ",
+        @"album":@"棘ナシ",
+        @"durationMs":@164592,
+        @"score":@76,
+    };
+    [TLTranslator registerReferenceTTML:LineTTML artist:@"TOGENASHI TOGEARI" title:@"melt into the dark"];
+    NSArray *meltTrans = TLFetchTranslations(@"TOGENASHI TOGEARI", @"melt into the dark",
+                                             @"2024 “凛音の理” 上海演唱会特别版", @"1781751501", 144.685);
+    NSCAssert(TLHasAnyTranslation(meltTrans),
+              @"TLTranslator bridges non-JP catalog title to JP title while preserving authoritative 161.773s duration");
+    NSArray<TLBLine *> *meltWords = TLBFetchProviderLines(@"TOGENASHI TOGEARI", @"melt into the dark",
+                                                          @"2024 “凛音の理” 上海演唱会特别版", @"1781751501",
+                                                          144.685, NO, @"netease", referenceEvidence, &wordProvider, &wordKind);
+    NSCAssert(TLBHasWords(meltWords),
+              @"TLTTMLBuilder keeps authoritative 161.773s catalog duration instead of 164.592s bridge duration");
+
+    // 4. Evidence-gated 2s..5s matching for mastering tail / integer QQ duration rounding (ETERNAL FLAME).
+    NSArray *efCands = @[
+        @{@"id":@"000HPUu52ANXNS", @"title":@"ETERNAL FLAME 〜空の箱〜", @"artist":@"ダイヤモンドダスト", @"duration":@204.0},
+        @{@"id":@"bad_edit", @"title":@"ETERNAL FLAME 〜空の箱〜 (1chorus edit)", @"artist":@"ダイヤモンドダスト", @"duration":@204.6},
+        @{@"id":@"bad_artist", @"title":@"ETERNAL FLAME 〜空の箱", @"artist":@"Aran", @"duration":@204.6},
+    ];
+    NSArray *efRanked = TLBRankCandidates(efCands, @"ETERNAL FLAME 〜空の箱〜", @"ダイヤモンドダスト", 207.471);
+    NSCAssert(efRanked.count == 1 && [efRanked[0][@"needsEvidence"] boolValue] &&
+              [efRanked[0][@"id"] isEqual:@"000HPUu52ANXNS"],
+              @"exact title + strong artist with delta=3.47s enters needsEvidence while edit/other artist remain rejected");
+
+    TestIdentityByID[@"1763003795"] = @{
+        @"appleMusicID":@"1763003795",
+        @"storefront":@"jp",
+        @"title":@"ETERNAL FLAME 〜空の箱〜",
+        @"artist":@"ダイヤモンドダスト",
+        @"album":@"TOGENASHI",
+        @"durationMs":@207471,
+    };
+    WrongTranslationOriginal = NO;
+    NSArray<TLBLine *> *efWords = TLBFetchProviderLines(@"DIAMOND DUST", @"ETERNAL FLAME (VOID)",
+                                                        @"TOGENASHI", @"1763003795",
+                                                        198.654, NO, @"netease", referenceEvidence, &wordProvider, &wordKind);
+    NSCAssert(TLBHasWords(efWords),
+              @"2.83s duration delta accepted when lyrics/timeline match Apple reference evidence");
+    WrongTranslationOriginal = YES;
+    NSArray<TLBLine *> *efRejected = TLBFetchProviderLines(@"DIAMOND DUST", @"ETERNAL FLAME (VOID)",
+                                                           @"TOGENASHI", @"1763003795",
+                                                           198.654, NO, @"netease", referenceEvidence, &wordProvider, &wordKind);
+    WrongTranslationOriginal = NO;
+    NSCAssert(efRejected == nil,
+              @"2.83s duration delta rejected when lyrics/timeline contradict Apple reference evidence");
+    NSLog(@"PASS playlist regressions: same-artist (Cover), storefront title, catalog duration, evidence-gated 2-5s");
+}
+
 static void TestCapturedSong(NSString *applePath, NSString *netEasePath) {
     NSDictionary *apple = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:applePath] options:0 error:NULL];
     NSDictionary *netEase = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:netEasePath] options:0 error:NULL];
@@ -223,6 +572,94 @@ static void TestCapturedSong(NSString *applePath, NSString *netEasePath) {
     NSLog(@"PASS captured かみさま lyric/timing verification: Apple=%lu NetEase=%lu",(unsigned long)reference.count,(unsigned long)candidate.count);
 }
 
+static void TestNoTTMLNegativeCacheAndSongManager(void) {
+    @synchronized (PipelineProtocol.class) { NoTTMLRequests = 0; }
+    [TLTTMLBuilder clearMemoryCache];
+
+    NSDate *firstStart = [NSDate date];
+    NSString *first = [TLTTMLBuilder replacementTTMLForTTML:LineTTML
+                                                      artist:@"NoTTMLArtist"
+                                                       title:@"NoTTMLSong"
+                                                       album:@"NoTTMLAlbum"
+                                                appleMusicID:@"999000111"
+                                                    duration:30];
+    double firstElapsed = -firstStart.timeIntervalSinceNow;
+    NSCAssert(first == nil, @"song without word-timed TTML falls back to nil");
+    NSCAssert(firstElapsed <= 2.5,
+              @"sync wait must honor shortened 2.0s budget instead of blocking 8-9s (got %.2fs)",
+              firstElapsed);
+
+    TLSongCacheEntry *noTTMLEntry = nil;
+    NSDate *pollDeadline = [NSDate dateWithTimeIntervalSinceNow:4.0];
+    while ([pollDeadline timeIntervalSinceNow] > 0) {
+        for (TLSongCacheEntry *entry in [TLSongCacheManager loadAllCachedSongs]) {
+            if ([entry.title isEqualToString:@"NoTTMLSong"]) {
+                noTTMLEntry = entry;
+                break;
+            }
+        }
+        if (noTTMLEntry.hasNoTTMLMarker) {
+            break;
+        }
+        usleep(100 * 1000);
+    }
+    NSCAssert(noTTMLEntry != nil && noTTMLEntry.hasNoTTMLMarker &&
+              !noTTMLEntry.hasTTMLCache && noTTMLEntry.fileCount >= 1,
+              @"cache manager must surface persisted noWordTimedTTML marker");
+
+    NSUInteger requestsAfterFirst = 0;
+    @synchronized (PipelineProtocol.class) { requestsAfterFirst = NoTTMLRequests; }
+    NSCAssert(requestsAfterFirst > 0, @"initial playback should have queried providers");
+
+    // Simulate process restart by dropping all in-memory TTML/flight caches.
+    [TLTTMLBuilder clearMemoryCache];
+    [TLTTMLBuilder clearLastWordTimingProvider];
+    [TLTTMLBuilder recordOriginalTTML:LineTTML];
+    [TLTTMLBuilder beginPlaybackMetadata:@{
+        @"artist": @"NoTTMLArtist",
+        @"title": @"NoTTMLSong",
+        @"appleMusicID": @"999000111",
+        @"duration": @30,
+    }];
+    NSDate *secondStart = [NSDate date];
+    NSString *second = [TLTTMLBuilder replacementTTMLForTTML:LineTTML
+                                                       artist:@"NoTTMLArtist"
+                                                        title:@"NoTTMLSong"
+                                                        album:@"NoTTMLAlbum"
+                                                 appleMusicID:@"999000111"
+                                                     duration:30];
+    double secondElapsed = -secondStart.timeIntervalSinceNow;
+    [TLTTMLBuilder recordFinalTTML:LineTTML];
+    NSUInteger requestsAfterSecond = 0;
+    @synchronized (PipelineProtocol.class) { requestsAfterSecond = NoTTMLRequests; }
+    NSCAssert(second == nil && secondElapsed < 0.1,
+              @"second playback skips fetch immediately via disk negative cache (got %.3fs)",
+              secondElapsed);
+    NSCAssert(requestsAfterSecond == requestsAfterFirst,
+              @"second playback must trigger zero HTTP requests (before=%lu after=%lu)",
+              (unsigned long)requestsAfterFirst, (unsigned long)requestsAfterSecond);
+    NSDictionary *diag = [TLTTMLBuilder ttmlDiagnostics];
+    NSCAssert([diag[@"wordRequestState"] isEqual:@"no-ttml-cached"],
+              @"diagnostics should report no-ttml-cached state, got %@", diag[@"wordRequestState"]);
+
+    // Verify clearing per-song cache deletes the negative marker.
+    NSUInteger removed = [TLSongCacheManager clearCacheForArtist:@"NoTTMLArtist"
+                                                           title:@"NoTTMLSong"
+                                                       filePaths:noTTMLEntry.filePaths];
+    NSCAssert(removed >= 1, @"clearing song cache must delete negative marker file");
+    [TLTTMLBuilder clearMemoryCache];
+    TLSongCacheEntry *afterClear = nil;
+    for (TLSongCacheEntry *entry in [TLSongCacheManager loadAllCachedSongs]) {
+        if ([entry.title isEqualToString:@"NoTTMLSong"]) {
+            afterClear = entry;
+            break;
+        }
+    }
+    NSCAssert(afterClear == nil, @"cleared no-TTML song should disappear from cache list");
+    NSLog(@"PASS no-TTML fast timeout (%.2fs) + persistent negative cache (%.3fs, 0 extra requests)",
+          firstElapsed, secondElapsed);
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         TestDirectory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -234,7 +671,7 @@ int main(int argc, const char **argv) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             @autoreleasepool {
-                TestRace(); TestBuilder(); TestTranslationEvidence(); TestDiagnostics();
+                TestRace(); TestBuilder(); TestTranslationEvidence(); TestDiagnostics(); TestPrefetchIsolation(); TestPerSongCacheAndOverride(); TestXMLEscapingAndCacheHealing(); TestPlaylistRegressions(); TestNoTTMLNegativeCacheAndSongManager();
                 if (argc == 3) TestCapturedSong(@(argv[1]),@(argv[2]));
             }
             dispatch_semaphore_signal(done);

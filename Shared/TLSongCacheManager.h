@@ -1,0 +1,56 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Aggregated cache and per-song source override state for one track.
+@interface TLSongCacheEntry : NSObject
+
+@property (nonatomic, copy) NSString *songKey;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *artist;
+@property (nonatomic, copy) NSString *album;
+@property (nonatomic, assign) double duration;
+@property (nonatomic, assign) NSTimeInterval fetchedAt;
+@property (nonatomic, assign) NSUInteger lineCount;
+@property (nonatomic, assign) NSUInteger translatedLineCount;
+@property (nonatomic, assign) unsigned long long totalBytes;
+@property (nonatomic, assign) NSUInteger fileCount;
+@property (nonatomic, copy) NSString *cachedProvider;
+@property (nonatomic, assign) BOOL hasTTMLCache;
+@property (nonatomic, assign) BOOL hasNoTTMLMarker;
+@property (nonatomic, assign) BOOL hasOfficialTranslation;
+@property (nonatomic, copy, nullable) NSString *overrideSource;
+@property (nonatomic, copy) NSArray<NSString *> *filePaths;
+
+@end
+
+/// Scans, filters, and clears per-song translation/TTML caches and persists
+/// per-song translation source overrides shared between Settings and Music.
+@interface TLSongCacheManager : NSObject
+
++ (nullable NSString *)songIdentityKeyForArtist:(nullable NSString *)artist
+                                          title:(nullable NSString *)title;
+
++ (NSString *)displayNameForSource:(nullable NSString *)source;
+
++ (NSArray<TLSongCacheEntry *> *)loadAllCachedSongs;
+
++ (NSUInteger)cachedSongCount;
+
++ (nullable NSString *)translationSourceOverrideForArtist:(nullable NSString *)artist
+                                                    title:(nullable NSString *)title;
+
++ (void)invalidateOverrideMemoryCache;
+
++ (BOOL)setTranslationSourceOverride:(nullable NSString *)source
+                           forArtist:(nullable NSString *)artist
+                               title:(nullable NSString *)title
+                            duration:(double)duration;
+
++ (NSUInteger)clearCacheForArtist:(nullable NSString *)artist
+                            title:(nullable NSString *)title
+                        filePaths:(nullable NSArray<NSString *> *)knownPaths;
+
+@end
+
+NS_ASSUME_NONNULL_END

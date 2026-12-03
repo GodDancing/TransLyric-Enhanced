@@ -16,6 +16,7 @@ typedef NSString * _Nullable (^TLTranslationProvider)(NSUInteger index, xmlNodeP
 @end
 
 static const xmlChar *kXMLLangNamespace = (const xmlChar *)"http://www.w3.org/XML/1998/namespace";
+static const xmlChar *kITunesNamespace = (const xmlChar *)"http://music.apple.com/lyric-ttml-internal";
 
 static void TLCopyProperty(xmlNodePtr from, xmlNodePtr to, const char *name) {
     xmlChar *value = xmlGetProp(from, (const xmlChar *)name);
@@ -29,6 +30,53 @@ static void TLRemoveXMLID(xmlDocPtr doc, xmlNodePtr node) {
     xmlNsPtr xmlNs = xmlSearchNsByHref(doc, node, kXMLLangNamespace);
     if (xmlNs) {
         xmlUnsetNsProp(node, xmlNs, (const xmlChar *)"id");
+    }
+}
+
+static NSString *TLSanitizeXMLText(NSString *text) {
+    if (text.length == 0) {
+        return text ?: @"";
+    }
+    NSMutableString *clean = nil;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        BOOL illegal = (c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) ||
+                       c == 0xFFFE || c == 0xFFFF;
+        if (illegal) {
+            if (!clean) {
+                clean = [[text substringToIndex:i] mutableCopy];
+            }
+        } else if (clean) {
+            [clean appendFormat:@"%C", c];
+        }
+    }
+    return clean ?: text;
+}
+
+static void TLSetNodeTextContent(xmlNodePtr node, NSString *text) {
+    if (!node) {
+        return;
+    }
+    NSString *sanitized = TLSanitizeXMLText(text);
+    const char *utf8 = sanitized.UTF8String ?: "";
+    if (node->type == XML_TEXT_NODE) {
+        xmlNodeSetContent(node, (const xmlChar *)utf8);
+        return;
+    }
+    xmlNodePtr child = node->children;
+    while (child) {
+        xmlNodePtr next = child->next;
+        xmlUnlinkNode(child);
+        xmlFreeNode(child);
+        child = next;
+    }
+    if (sanitized.length > 0) {
+        // Use xmlNewText rather than xmlNodeSetContent so "&" and entity-like
+        // tokens (e.g. "&nbsp;") are written as literal text, never parsed as XML entities.
+        xmlNodePtr textNode = xmlNewText((const xmlChar *)utf8);
+        if (textNode) {
+            xmlAddChild(node, textNode);
+        }
     }
 }
 
@@ -236,7 +284,7 @@ static void TLStripOuterHarmonyParens(xmlNodePtr bgSpan) {
         if (c == '(' || c == 0xFF08) {
             NSMutableString *mut = [text mutableCopy];
             [mut deleteCharactersInRange:NSMakeRange(index, 1)];
-            xmlNodeSetContent(node, (const xmlChar *)mut.UTF8String);
+            TLSetNodeTextContent(node, mut);
         }
         break;
     }
@@ -262,7 +310,7 @@ static void TLStripOuterHarmonyParens(xmlNodePtr bgSpan) {
         if (c == ')' || c == 0xFF09) {
             NSMutableString *mut = [text mutableCopy];
             [mut deleteCharactersInRange:NSMakeRange((NSUInteger)index, 1)];
-            xmlNodeSetContent(node, (const xmlChar *)mut.UTF8String);
+            TLSetNodeTextContent(node, mut);
         }
         break;
     }
@@ -313,7 +361,8 @@ static xmlNodePtr TLMakeSpan(xmlDocPtr doc, xmlNodePtr paragraph, NSString *plac
     TLCopyProperty(paragraph, span, "begin");
     TLCopyProperty(paragraph, span, "end");
 
-    xmlNodePtr text = xmlNewText((const xmlChar *)placeholder.UTF8String);
+    NSString *sanitized = TLSanitizeXMLText(placeholder);
+    xmlNodePtr text = xmlNewText((const xmlChar *)(sanitized.UTF8String ?: ""));
     if (text) {
         xmlAddChild(span, text);
     }
@@ -351,6 +400,164 @@ static double TLClockSeconds(NSString *clock) {
         seconds = seconds * 60.0 + part.doubleValue;
     }
     return seconds;
+}
+
+static NSString *TLFormatClockSeconds(double seconds) {
+    if (seconds < 0) {
+        seconds = 0;
+    }
+    long long totalMillis = llround(seconds * 1000.0);
+    long long hours = totalMillis / 3600000LL;
+    long long rem = totalMillis % 3600000LL;
+    long long minutes = rem / 60000LL;
+    long long secsMillis = rem % 60000LL;
+    double secs = (double)secsMillis / 1000.0;
+    if (hours > 0) {
+        return [NSString stringWithFormat:@"%lld:%02lld:%06.3f", hours, minutes, secs];
+    }
+    if (minutes > 0) {
+        return [NSString stringWithFormat:@"%lld:%06.3f", minutes, secs];
+    }
+    return [NSString stringWithFormat:@"%.3f", secs];
+}
+
+static void TLPreStartSpanRange(const xmlChar *beginAttr, const xmlChar *endAttr,
+                                  NSString **outBegin, NSString **outEnd) {
+    if (!beginAttr || beginAttr[0] == '\0') {
+        if (outBegin) *outBegin = nil;
+        if (outEnd) *outEnd = nil;
+        return;
+    }
+    NSString *beginStr = [NSString stringWithUTF8String:(const char *)beginAttr];
+    double b = TLClockSeconds(beginStr);
+    if (b < 0) {
+        if (outBegin) *outBegin = beginStr;
+        if (outEnd) *outEnd = beginStr;
+        return;
+    }
+    double e = -1;
+    if (endAttr && endAttr[0] != '\0') {
+        e = TLClockSeconds([NSString stringWithUTF8String:(const char *)endAttr]);
+    }
+    NSString *preBegin = nil;
+    NSString *preEnd = nil;
+    if (b >= 2.0) {
+        preBegin = TLFormatClockSeconds(b - 2.0);
+        preEnd = TLFormatClockSeconds(b - 1.99);
+    } else if (b > 0.01) {
+        preBegin = @"0.000";
+        preEnd = @"0.001";
+    } else {
+        preBegin = @"0.000";
+        preEnd = TLFormatClockSeconds((e > 0.001) ? MIN(e, 0.001) : 0.001);
+    }
+    if (outBegin) *outBegin = preBegin;
+    if (outEnd) *outEnd = preEnd;
+}
+
+static BOOL TLParagraphHasTimedWordSpan(xmlNodePtr paragraph) {
+    if (!paragraph) {
+        return NO;
+    }
+    for (xmlNodePtr child = paragraph->children; child; child = child->next) {
+        if (child->type != XML_ELEMENT_NODE ||
+            xmlStrcmp(child->name, (const xmlChar *)"span") != 0) {
+            continue;
+        }
+        if (TLNodeIsBackgroundVocal(child) || TLNodeHasMetadataRole(child)) {
+            continue;
+        }
+        xmlChar *begin = TLGetAttributeByLocalName(child, "begin");
+        BOOL hasBegin = (begin && begin[0] != '\0');
+        if (begin) {
+            xmlFree(begin);
+        }
+        if (hasBegin) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void TLPromoteDocToWordTiming(xmlDocPtr doc, xmlNodeSetPtr paragraphs,
+                                     BOOL instantLineHighlight) {
+    if (!doc) {
+        return;
+    }
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    if (root) {
+        xmlNsPtr itunesNs = xmlSearchNsByHref(doc, root, kITunesNamespace);
+        if (!itunesNs) {
+            itunesNs = xmlNewNs(root, kITunesNamespace, (const xmlChar *)"itunes");
+        }
+        if (itunesNs) {
+            xmlUnsetProp(root, (const xmlChar *)"timing");
+            xmlSetNsProp(root, itunesNs, (const xmlChar *)"timing",
+                         (const xmlChar *)"Word");
+        }
+    }
+    if (!paragraphs) {
+        return;
+    }
+    for (int i = 0; i < paragraphs->nodeNr; i++) {
+        xmlNodePtr paragraph = paragraphs->nodeTab[i];
+        if (!paragraph || paragraph->type != XML_ELEMENT_NODE) {
+            continue;
+        }
+        if (TLParagraphLooksLikeCredit(paragraph) ||
+            TLParagraphHasTimedWordSpan(paragraph)) {
+            continue;
+        }
+        xmlChar *begin = TLGetAttributeByLocalName(paragraph, "begin");
+        xmlChar *end = TLGetAttributeByLocalName(paragraph, "end");
+        BOOL hasTiming = (begin && begin[0] != '\0' && end && end[0] != '\0');
+        if (!hasTiming) {
+            if (begin) xmlFree(begin);
+            if (end) xmlFree(end);
+            continue;
+        }
+
+        NSMutableArray<NSValue *> *childrenToWrap = [NSMutableArray array];
+        for (xmlNodePtr child = paragraph->children; child; child = child->next) {
+            if (child->type == XML_ELEMENT_NODE &&
+                xmlStrcmp(child->name, (const xmlChar *)"span") == 0 &&
+                (TLNodeIsBackgroundVocal(child) || TLNodeHasMetadataRole(child))) {
+                continue;
+            }
+            [childrenToWrap addObject:[NSValue valueWithPointer:child]];
+        }
+
+        if (childrenToWrap.count > 0) {
+            xmlNodePtr wordSpan = xmlNewDocNode(doc, paragraph->ns,
+                                                (const xmlChar *)"span", NULL);
+            if (wordSpan) {
+                if (instantLineHighlight) {
+                    NSString *preBegin = nil;
+                    NSString *preEnd = nil;
+                    TLPreStartSpanRange(begin, end, &preBegin, &preEnd);
+                    xmlSetProp(wordSpan, (const xmlChar *)"begin",
+                               (const xmlChar *)(preBegin.UTF8String ?: (const char *)begin));
+                    xmlSetProp(wordSpan, (const xmlChar *)"end",
+                               (const xmlChar *)(preEnd.UTF8String ?: (const char *)end));
+                } else {
+                    xmlSetProp(wordSpan, (const xmlChar *)"begin", begin);
+                    xmlSetProp(wordSpan, (const xmlChar *)"end", end);
+                }
+                for (NSValue *val in childrenToWrap) {
+                    xmlNodePtr child = (xmlNodePtr)val.pointerValue;
+                    xmlUnlinkNode(child);
+                    xmlAddChild(wordSpan, child);
+                }
+                if (paragraph->children) {
+                    xmlAddPrevSibling(paragraph->children, wordSpan);
+                } else {
+                    xmlAddChild(paragraph, wordSpan);
+                }
+            }
+        }
+        xmlFree(begin);
+        xmlFree(end);
+    }
 }
 
 static xmlNodePtr TLEnsureITunesMetadata(xmlDocPtr doc) {
@@ -501,7 +708,7 @@ static xmlNodePtr TLEnsureTranslationBlock(xmlDocPtr doc, xmlNodePtr translation
 }
 
 static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
-                                 const char *key, const char *text,
+                                 const char *key, NSString *text,
                                  TLTranslationStyle style) {
     for (xmlNodePtr child = block->children; child; child = child->next) {
         if (child->type != XML_ELEMENT_NODE) {
@@ -512,7 +719,7 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
         }
         xmlChar *forAttr = xmlGetProp(child, (const xmlChar *)"for");
         if (forAttr && xmlStrcmp(forAttr, (const xmlChar *)key) == 0) {
-            xmlNodeSetContent(child, (const xmlChar *)text);
+            TLSetNodeTextContent(child, text);
             TLApplyTranslationStyle(doc, child, style);
             xmlFree(forAttr);
             return;
@@ -527,7 +734,7 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
         return;
     }
     xmlSetProp(textNode, (const xmlChar *)"for", (const xmlChar *)key);
-    xmlNodeSetContent(textNode, (const xmlChar *)text);
+    TLSetNodeTextContent(textNode, text);
     xmlAddChild(block, textNode);
     TLApplyTranslationStyle(doc, textNode, style);
 }
@@ -646,6 +853,54 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
         return nil;
     }
     return [ttml substringWithRange:[match rangeAtIndex:1]];
+}
+
++ (BOOL)isWordTimedTTML:(NSString *)ttml {
+    if (ttml.length == 0) {
+        return NO;
+    }
+    NSData *utf8 = [ttml dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8.length == 0) {
+        return NO;
+    }
+    xmlDocPtr doc = xmlReadMemory((const char *)utf8.bytes, (int)utf8.length,
+                                  "timing.ttml", NULL,
+                                  XML_PARSE_NONET | XML_PARSE_RECOVER);
+    if (!doc) {
+        return NO;
+    }
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    BOOL timingIsWord = NO;
+    if (root) {
+        xmlChar *timing = TLGetAttributeByLocalName(root, "timing");
+        if (timing) {
+            NSString *val = [NSString stringWithUTF8String:(const char *)timing];
+            timingIsWord = ([val caseInsensitiveCompare:@"word"] == NSOrderedSame);
+            xmlFree(timing);
+        }
+    }
+    if (!timingIsWord) {
+        xmlFreeDoc(doc);
+        return NO;
+    }
+
+    BOOL hasTimedWordSpan = NO;
+    xmlXPathContextPtr context = xmlXPathNewContext(doc);
+    xmlXPathObjectPtr result = context
+        ? xmlXPathEvalExpression((const xmlChar *)"//*[local-name()='p']", context)
+        : NULL;
+    if (result && result->nodesetval) {
+        for (int i = 0; i < result->nodesetval->nodeNr; i++) {
+            if (TLParagraphHasTimedWordSpan(result->nodesetval->nodeTab[i])) {
+                hasTimedWordSpan = YES;
+                break;
+            }
+        }
+    }
+    if (result) xmlXPathFreeObject(result);
+    if (context) xmlXPathFreeContext(context);
+    xmlFreeDoc(doc);
+    return hasTimedWordSpan;
 }
 
 + (NSUInteger)lineCountForTTML:(NSString *)ttml {
@@ -856,6 +1111,12 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
 
     xmlNodeSetPtr set = result->nodesetval;
 
+    if (strategy == TLInjectionStrategyText &&
+        (style == TLTranslationStyleLineWordBG ||
+         style == TLTranslationStyleLineWordBGLine)) {
+        TLPromoteDocToWordTiming(doc, set, style == TLTranslationStyleLineWordBGLine);
+    }
+
     xmlNodePtr translationBlocks[3] = {NULL, NULL, NULL};
     static const char *translationLanguages[3] = {"zh-Hans-CN", "zh-Hans", "zh-CN"};
     if (strategy == TLInjectionStrategyTranslations) {
@@ -920,8 +1181,7 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
                 xmlSetNsProp(existingTranslation, xmlNs, (const xmlChar *)"lang",
                              (const xmlChar *)"zh-Hans-CN");
             }
-            xmlNodeSetContent(existingTranslation,
-                              (const xmlChar *)translation.UTF8String);
+            TLSetNodeTextContent(existingTranslation, translation);
             injected++;
             continue;
         }
@@ -959,7 +1219,9 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
                 break;
             }
             case TLInjectionStrategyText: {
-                if (style == TLTranslationStyleBackground) {
+                if (style == TLTranslationStyleBackground ||
+                    style == TLTranslationStyleLineWordBG ||
+                    style == TLTranslationStyleLineWordBGLine) {
                     // All translations live in the harmony lane:
                     //   - existing harmony: strip the authored outer
                     //     parentheses (Apple's normal display omits them),
@@ -1008,15 +1270,34 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
                     xmlNodePtr inner = xmlNewDocNode(doc, paragraph->ns,
                                                      (const xmlChar *)"span", NULL);
                     if (inner) {
-                        TLCopyProperty(paragraph, inner, "begin");
-                        TLCopyProperty(paragraph, inner, "end");
+                        if (style == TLTranslationStyleLineWordBGLine) {
+                            xmlChar *pBegin = TLGetAttributeByLocalName(paragraph, "begin");
+                            xmlChar *pEnd = TLGetAttributeByLocalName(paragraph, "end");
+                            NSString *preBegin = nil;
+                            NSString *preEnd = nil;
+                            TLPreStartSpanRange(pBegin, pEnd, &preBegin, &preEnd);
+                            if (preBegin.length > 0 && preEnd.length > 0) {
+                                xmlSetProp(inner, (const xmlChar *)"begin",
+                                           (const xmlChar *)preBegin.UTF8String);
+                                xmlSetProp(inner, (const xmlChar *)"end",
+                                           (const xmlChar *)preEnd.UTF8String);
+                            } else {
+                                TLCopyProperty(paragraph, inner, "begin");
+                                TLCopyProperty(paragraph, inner, "end");
+                            }
+                            if (pBegin) xmlFree(pBegin);
+                            if (pEnd) xmlFree(pEnd);
+                        } else {
+                            TLCopyProperty(paragraph, inner, "begin");
+                            TLCopyProperty(paragraph, inner, "end");
+                        }
                         xmlNsPtr innerXmlNs = xmlSearchNsByHref(doc, paragraph,
                                                                 kXMLLangNamespace);
                         if (innerXmlNs) {
                             xmlSetNsProp(inner, innerXmlNs, (const xmlChar *)"lang",
                                          (const xmlChar *)"zh-Hans-CN");
                         }
-                        xmlNodeSetContent(inner, (const xmlChar *)translation.UTF8String);
+                        TLSetNodeTextContent(inner, translation);
                         xmlAddChild(bgSpan, inner);
                     }
 
@@ -1034,7 +1315,8 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
                 }
 
                 if (style == TLTranslationStylePlain) {
-                    xmlNodePtr node = xmlNewText((const xmlChar *)translation.UTF8String);
+                    NSString *sanitized = TLSanitizeXMLText(translation);
+                    xmlNodePtr node = xmlNewText((const xmlChar *)(sanitized.UTF8String ?: ""));
                     if (node) {
                         xmlAddChild(target, node);
                     }
@@ -1071,7 +1353,8 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
                     }
                 }
 
-                xmlNodePtr text = xmlNewText((const xmlChar *)translation.UTF8String);
+                NSString *sanitized = TLSanitizeXMLText(translation);
+                xmlNodePtr text = xmlNewText((const xmlChar *)(sanitized.UTF8String ?: ""));
                 if (text) {
                     xmlAddChild(span, text);
                 }
@@ -1084,7 +1367,7 @@ static void TLSetTranslationText(xmlDocPtr doc, xmlNodePtr block,
                     for (int i = 0; i < 3; i++) {
                         if (translationBlocks[i]) {
                             TLSetTranslationText(doc, translationBlocks[i],
-                                                 (const char *)key, translation.UTF8String,
+                                                 (const char *)key, translation,
                                                  style);
                         }
                     }

@@ -6,11 +6,17 @@
 @interface TestStore : NSObject
 @property(nonatomic) long long adamID;
 @property(nonatomic) long long subscriptionAdamID;
+@property(nonatomic) long long purchasedAdamID;
 @end
 @implementation TestStore
 @end
 
 static NSArray *TestResults;
+static NSDictionary *Song(NSString *title, NSString *artist, NSString *album, NSInteger ms) {
+    return @{@"kind": @"song", @"trackId": @1499378615, @"trackName": title,
+             @"artistName": artist, @"collectionName": album, @"trackTimeMillis": @(ms)};
+}
+
 @interface CatalogProtocol : NSURLProtocol
 @end
 @implementation CatalogProtocol
@@ -19,7 +25,17 @@ static NSArray *TestResults;
 }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
 - (void)startLoading {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"results": TestResults ?: @[]}
+    NSURL *url = self.request.URL;
+    NSArray *results = TestResults ?: @[];
+    if ([url.path isEqualToString:@"/lookup"]) {
+        NSString *query = url.query ?: @"";
+        if ([query containsString:@"id=1781751501"]) {
+            results = [query containsString:@"country=cn"]
+                ? @[Song(@"melt into the dark", @"TOGENASHI TOGEARI", @"2024 “凛音の理” 上海演唱会特别版", 161800)]
+                : @[];
+        }
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"results": results}
                                                  options:0 error:NULL];
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
         statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"application/json"}];
@@ -41,11 +57,6 @@ static NSArray *TestResults;
 }
 @end
 
-static NSDictionary *Song(NSString *title, NSString *artist, NSString *album, NSInteger ms) {
-    return @{@"kind": @"song", @"trackId": @1499378615, @"trackName": title,
-             @"artistName": artist, @"collectionName": album, @"trackTimeMillis": @(ms)};
-}
-
 static NSDictionary *Resolve(NSString *title, NSString *artist, NSString *album, double duration) {
     return [TLTrackIdentityResolver catalogIdentityForArtist:artist title:title album:album
                                                    duration:duration timeout:2];
@@ -60,6 +71,10 @@ int main(int argc, const char **argv) {
         NSCAssert([[TLAppleMusicIdentity catalogIDFromSong:song] isEqual:@"1499378615"], @"scalar fallback");
         store.subscriptionAdamID = 1505683998;
         NSCAssert([[TLAppleMusicIdentity catalogIDFromSong:song] isEqual:@"1505683998"], @"subscription ID");
+        TestStore *purchasedStore = [TestStore new];
+        purchasedStore.purchasedAdamID = 1612345678;
+        NSDictionary *purchasedSong = @{@"identifiers": @{@"universalStore": purchasedStore}};
+        NSCAssert([[TLAppleMusicIdentity catalogIDFromSong:purchasedSong] isEqual:@"1612345678"], @"purchased ID");
         NSCAssert([TLAppleMusicIdentity catalogIDFromSong:@{@"identifiers": @{@"vendorID": @123456789}}] == nil, @"vendor ID is not catalog ID");
         for (id value in @[@0, @(-1), @1.5, @"i.library-id", @"１２３４５６７８", NSNull.null]) {
             NSCAssert([TLAppleMusicIdentity catalogIDFromValue:value] == nil, @"invalid ID %@", value);
@@ -100,6 +115,10 @@ int main(int argc, const char **argv) {
                     // successfully populated strict-catalog cache.
                     [TLTrackIdentityResolver identityForArtist:nil title:nil album:nil duration:0 timeout:0];
                     NSCAssert(Resolve(@"After Hours", @"Abel Tesfaye", @"After Hours", 361.1) != nil, @"cache survives other entry points");
+                    NSDictionary *cnTrack = [TLTrackIdentityResolver identityForAppleMusicID:@"1781751501" timeout:2];
+                    NSCAssert([cnTrack[@"storefront"] isEqual:@"cn"] &&
+                              [cnTrack[@"durationMs"] longLongValue] == 161800,
+                              @"China-exclusive track ID falls through to cn storefront and returns durationMs");
                 }
             }
             dispatch_semaphore_signal(done);

@@ -1,4 +1,6 @@
 #import "TLSourceListController.h"
+#import "lycRootListController.h"
+#import "../Shared/TLConstants.h"
 
 @interface TLSourceListController ()
 @property(nonatomic, copy) NSString *sourceKey;
@@ -28,8 +30,11 @@
         self.allValues = @[@"apple", @"netease", @"qq"];
         self.allTitles = @[@"Apple Music 官方 TTML", @"网易云音乐 YRC", @"QQ 音乐 QRC"];
     }
-    NSArray *saved = [[self sourceDefaults] arrayForKey:
-        [self.sourceKey stringByAppendingString:@"Order"]];
+    NSString *orderKey = [self.sourceKey stringByAppendingString:@"Order"];
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:TLPreferencesPath()];
+    NSArray *saved = ([prefs isKindOfClass:[NSDictionary class]] && [prefs[orderKey] isKindOfClass:[NSArray class]])
+        ? prefs[orderKey]
+        : [[self sourceDefaults] arrayForKey:orderKey];
     self.activeValues = [NSMutableArray array];
     for (NSString *value in saved) if ([self.allValues containsObject:value] && ![self.activeValues containsObject:value]) [self.activeValues addObject:value];
     if (saved.count == 0) {
@@ -63,10 +68,16 @@
 - (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 - (void)saveOrder {
+    NSString *orderKey = [self.sourceKey stringByAppendingString:@"Order"];
+    NSString *primary = self.activeValues.firstObject ?: @"netease";
     NSUserDefaults *defaults = [self sourceDefaults];
-    [defaults setObject:self.activeValues forKey:[self.sourceKey stringByAppendingString:@"Order"]];
-    [defaults setObject:self.activeValues.firstObject ?: @"netease" forKey:self.sourceKey];
+    [defaults setObject:self.activeValues forKey:orderKey];
+    [defaults setObject:primary forKey:self.sourceKey];
     [defaults synchronize];
+    [lycRootListController writePreferenceUpdates:@{
+        orderKey: [self.activeValues copy],
+        self.sourceKey: primary,
+    }];
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }

@@ -43,7 +43,7 @@ static const NSUInteger kMaxBodyBytes = 64 * 1024;
 }
 
 - (void)appendEvent:(NSString *)event body:(nullable NSString *)body {
-    if (event.length == 0) {
+    if (event.length == 0 || !TLLoggingEnabled()) {
         return;
     }
 

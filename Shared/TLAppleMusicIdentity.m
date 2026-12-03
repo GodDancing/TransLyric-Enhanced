@@ -41,6 +41,7 @@ static id TLAppleIdentityValue(id object, NSString *key) {
     NSArray *paths = @[
         @[@"identifiers", @"universalStore", @"subscriptionAdamID"],
         @[@"identifiers", @"universalStore", @"adamID"],
+        @[@"identifiers", @"universalStore", @"purchasedAdamID"],
         @[@"identifiers", @"universalStore", @"storeID"],
         @[@"identifiers", @"storeID"], @[@"storeID"], @[@"storeIDString"]
     ];

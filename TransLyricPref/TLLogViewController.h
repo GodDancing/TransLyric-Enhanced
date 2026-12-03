@@ -1,5 +1,5 @@
-#import <Preferences/PSViewController.h>
+#import <UIKit/UIKit.h>
 
-@interface TLLogViewController : PSViewController
+@interface TLLogViewController : UIViewController
 
 @end

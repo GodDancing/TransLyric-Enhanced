@@ -1,6 +1,7 @@
 #import "lycRootListController.h"
 #import "TLSourceListController.h"
 #import "TLAppleCredentialsController.h"
+#import "TLCacheSongsController.h"
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -9,6 +10,7 @@
 #import <unistd.h>
 
 #import "../Shared/TLConstants.h"
+#import "../Shared/TLSongCacheManager.h"
 
 static PSSpecifier *TLFindSpecifier(NSArray<PSSpecifier *> *specifiers, NSString *identifier) {
     for (PSSpecifier *specifier in specifiers) {
@@ -43,9 +45,89 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
 
 @implementation lycRootListController
 
++ (void)writePreferenceUpdates:(NSDictionary<NSString *, id> *)updates {
+    if (updates.count == 0) {
+        return;
+    }
+    NSString *path = TLPreferencesPath();
+    if (path.length == 0) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:NULL];
+    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:path];
+    NSMutableDictionary *mutable = [existing isKindOfClass:[NSDictionary class]]
+        ? [existing mutableCopy]
+        : [NSMutableDictionary dictionary];
+    [updates enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, BOOL *stop) {
+        if (key.length == 0) {
+            return;
+        }
+        if ([obj isKindOfClass:[NSNull class]]) {
+            [mutable removeObjectForKey:key];
+        } else {
+            mutable[key] = obj;
+        }
+    }];
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:mutable
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:NULL];
+    if (data && [data writeToFile:path options:NSDataWritingAtomic error:NULL]) {
+        [fm setAttributes:@{NSFilePosixPermissions: @0644} ofItemAtPath:path error:NULL];
+    }
+}
+
+- (id)readPreferenceValue:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length > 0) {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:TLPreferencesPath()];
+        if ([prefs isKindOfClass:[NSDictionary class]] && prefs[key] != nil) {
+            return prefs[key];
+        }
+    }
+    id defaultValue = [specifier propertyForKey:@"default"];
+    if (defaultValue != nil) {
+        return defaultValue;
+    }
+    return [super readPreferenceValue:specifier];
+}
+
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    [super setPreferenceValue:value specifier:specifier];
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length == 0) {
+        return;
+    }
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                             (__bridge CFPropertyListRef)value,
+                             (__bridge CFStringRef)TLPrefDomain);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)TLPrefDomain);
+    [[self class] writePreferenceUpdates:@{key: value ?: [NSNull null]}];
+    if ([key isEqualToString:TLKeyDebugLogging]) {
+        TLInvalidateLoggingEnabledCache();
+    }
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     PSSpecifier *specifier = [self specifierAtIndexPath:indexPath];
     NSString *identifier = [specifier identifier];
+    if ([identifier isEqualToString:@"translationCacheCell"]) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        TLCacheSongsController *cacheController = [[TLCacheSongsController alloc] init];
+        __weak typeof(self) weakSelf = self;
+        cacheController.onDismiss = ^{
+            [weakSelf updateTranslationCacheCell];
+        };
+        UINavigationController *navigation = [[UINavigationController alloc]
+            initWithRootViewController:cacheController];
+        navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:navigation animated:YES completion:nil];
+        return;
+    }
     if ([identifier isEqualToString:@"appleCredentialsCell"]) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
         UINavigationController *navigation = [[UINavigationController alloc]
@@ -76,7 +158,6 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self updateLastHookCell];
     [self updateTranslationCacheCell];
     [self updateBuildInfoCell];
 }
@@ -98,31 +179,6 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
     return TLReadLatestSnapshot();
 }
 
-- (NSString *)lastHookSummaryFromLog {
-    NSString *log = [self readLogFile];
-    for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
-        if ([line hasPrefix:@"# last_hook: "]) {
-            NSString *value = [line substringFromIndex:[@"# last_hook: " length]];
-            if ([value isEqualToString:@"(none)"] || value.length == 0) {
-                return nil;
-            }
-            return value;
-        }
-    }
-    return nil;
-}
-
-- (void)updateLastHookCell {
-    PSSpecifier *specifier = TLFindSpecifier([self specifiers], @"lastHookCell");
-    if (!specifier) {
-        return;
-    }
-    NSString *summary = [self lastHookSummaryFromLog];
-    [specifier setProperty:(summary ?: @"暂无记录（请确认 Music 正在播放且已启用）")
-                    forKey:@"label"];
-    [self reloadSpecifier:specifier animated:NO];
-}
-
 // MARK: - Translation cache
 
 - (void)updateTranslationCacheCell {
@@ -130,12 +186,26 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
     if (!specifier) {
         return;
     }
-    NSUInteger count = TLTranslationCacheFileCount();
-    unsigned long long bytes = TLTranslationCacheSizeBytes();
-    NSString *label = [NSString stringWithFormat:@"%lu 个文件 · %@",
-                       (unsigned long)count, TLFormatByteCount(bytes)];
-    [specifier setProperty:label forKey:@"label"];
-    [self reloadSpecifier:specifier animated:NO];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSUInteger songCount = [TLSongCacheManager cachedSongCount];
+        unsigned long long bytes = TLTranslationCacheSizeBytes();
+        NSString *label = songCount > 0
+            ? [NSString stringWithFormat:@"管理缓存歌曲（%lu 首 · %@）",
+               (unsigned long)songCount, TLFormatByteCount(bytes)]
+            : @"管理缓存歌曲（暂无缓存）";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PSSpecifier *target = TLFindSpecifier([weakSelf specifiers], @"translationCacheCell");
+            if (!target) {
+                return;
+            }
+            target.name = label;
+            [target setProperty:label forKey:@"label"];
+            if ([weakSelf isViewLoaded]) {
+                [weakSelf reloadSpecifier:target animated:NO];
+            }
+        });
+    });
 }
 
 // MARK: - Darwin bridge
@@ -199,9 +269,9 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
 - (void)clearLog { [self clearLog:nil]; }
 - (void)viewMatchDiagnostics { [self viewMatchDiagnostics:nil]; }
 
+// Deprecated diagnostic actions (hidden in release UI; kept for diagnostic builds).
 - (void)refreshLog:(PSSpecifier *)specifier {
     [self requestDumpWithCompletion:^(NSString *log, BOOL changed) {
-        [self updateLastHookCell];
         if (changed) {
             [self showAlertWithTitle:@"刷新日志"
                              message:[NSString stringWithFormat:@"已获取 %lu 字符（%lu 字节）",
@@ -259,6 +329,7 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
                 [line containsString:@"translate"] ||
                 [line containsString:@"reserve-"] ||
                 [line containsString:@"preload."] ||
+                [line containsString:@"prefetch."] ||
                 [line containsString:@"mtext"] ||
                 [line containsString:@"label-text"] ||
                 [line containsString:@"lyrics-model"] ||
@@ -294,7 +365,7 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
         }
 
         NSArray<NSString *> *needles = @[
-            @"setTTML", @"firstplay", @"ttmlbuilder",
+            @"setTTML", @"firstplay", @"prefetch.", @"ttmlbuilder",
             @"apple.official", @"apple official",
             @"builder quality", @"builder fetch ", @"builder identity.",
             @"builder identity.bridge", @"builder accept", @"builder album.",
@@ -410,7 +481,7 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
     NSString *log = TLReadPreloadLog();
     if (log.length == 0) {
         [self showAlertWithTitle:@"没有预加载日志"
-                         message:@"请确认「预加载后续歌曲」已打开，顺序播放并打开歌词页后再复制。"];
+                         message:@"请确认「日志开关」已打开，顺序播放歌曲后再复制。"];
         return;
     }
     [UIPasteboard generalPasteboard].string = log;
@@ -427,11 +498,11 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
                                      : @"无法删除预加载日志文件。"];
 }
 
+// Deprecated diagnostic action (hidden in release UI).
 - (void)clearLog:(PSSpecifier *)specifier {
     [self postDarwinNotification:TLClearNotification];
     // Music may not be running; remove the on-disk snapshots directly too.
     TLClearLogFiles();
-    [self updateLastHookCell];
     [self showAlertWithTitle:@"已清空"
                      message:@"已清空内存日志和落盘快照。"];
 }
