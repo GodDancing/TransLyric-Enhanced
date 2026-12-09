@@ -482,44 +482,6 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             TLSCAttachFileToEntry(entry, path, TLSCFileSize(fm, path), seenSetFor(songKey));
         }
 
-        NSString *matchesDir = [cacheDir stringByAppendingPathComponent:@"matches"];
-        for (NSString *name in [fm contentsOfDirectoryAtPath:matchesDir error:NULL]) {
-            if (![name hasSuffix:@".json"]) {
-                continue;
-            }
-            NSString *path = [matchesDir stringByAppendingPathComponent:name];
-            NSData *data = [NSData dataWithContentsOfFile:path];
-            if (data.length == 0) {
-                continue;
-            }
-            id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-            if (![root isKindOfClass:[NSDictionary class]]) {
-                continue;
-            }
-            NSString *title = TLSCString(root[@"title"]);
-            NSString *artist = TLSCString(root[@"artist"]);
-            NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
-            if (songKey.length == 0) {
-                continue;
-            }
-            TLSongCacheEntry *entry = TLSCGetOrCreateEntry(entries, songKey, artist, title);
-            NSDictionary *match = [root[@"match"] isKindOfClass:[NSDictionary class]] ? root[@"match"] : nil;
-            NSString *provider = TLSCString(match[@"provider"]);
-            if (provider.length > 0 && ![provider isEqualToString:@"auto"] && entry.cachedProvider.length == 0) {
-                entry.cachedProvider = provider;
-            }
-            NSString *album = TLSCString(match[@"album"]);
-            if (album.length > 0 && entry.album.length == 0) {
-                entry.album = album;
-            }
-            NSTimeInterval savedAt = [root[@"savedAt"] respondsToSelector:@selector(doubleValue)]
-                ? [root[@"savedAt"] doubleValue] : 0;
-            if (savedAt > entry.fetchedAt) {
-                entry.fetchedAt = savedAt;
-            }
-            TLSCAttachFileToEntry(entry, path, TLSCFileSize(fm, path), seenSetFor(songKey));
-        }
-
         NSString *ttmlDir = [cacheDir stringByAppendingPathComponent:@"ttml"];
         for (NSString *name in [fm contentsOfDirectoryAtPath:ttmlDir error:NULL]) {
             if (![name hasSuffix:@".ttml.meta.plist"]) {
@@ -574,6 +536,49 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             if (hasTTMLFile) {
                 TLSCAttachFileToEntry(entry, ttmlPath, TLSCFileSize(fm, ttmlPath), seenSetFor(songKey));
             }
+        }
+
+        NSString *matchesDir = [cacheDir stringByAppendingPathComponent:@"matches"];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:matchesDir error:NULL]) {
+            if (![name hasSuffix:@".json"]) {
+                continue;
+            }
+            NSString *path = [matchesDir stringByAppendingPathComponent:name];
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            if (data.length == 0) {
+                continue;
+            }
+            id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            if (![root isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSString *title = TLSCString(root[@"title"]);
+            NSString *artist = TLSCString(root[@"artist"]);
+            NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
+            if (songKey.length == 0) {
+                continue;
+            }
+            // Match receipts are diagnostic-only; attach them to existing cached songs
+            // without creating standalone empty entries for unmatched or alias receipts.
+            TLSongCacheEntry *entry = entries[songKey];
+            if (!entry) {
+                continue;
+            }
+            NSDictionary *match = [root[@"match"] isKindOfClass:[NSDictionary class]] ? root[@"match"] : nil;
+            NSString *provider = TLSCString(match[@"provider"]);
+            if (provider.length > 0 && ![provider isEqualToString:@"auto"] && entry.cachedProvider.length == 0) {
+                entry.cachedProvider = provider;
+            }
+            NSString *album = TLSCString(match[@"album"]);
+            if (album.length > 0 && entry.album.length == 0) {
+                entry.album = album;
+            }
+            NSTimeInterval savedAt = [root[@"savedAt"] respondsToSelector:@selector(doubleValue)]
+                ? [root[@"savedAt"] doubleValue] : 0;
+            if (savedAt > entry.fetchedAt) {
+                entry.fetchedAt = savedAt;
+            }
+            TLSCAttachFileToEntry(entry, path, TLSCFileSize(fm, path), seenSetFor(songKey));
         }
 
         for (NSString *songKey in [entries allKeys]) {
@@ -697,6 +702,156 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
                                          (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
                                          NULL, NULL, YES);
     return written;
+}
+
++ (BOOL)parseAMLyricsArtist:(nullable NSString *)rawArtist
+                   outTitle:(NSString * _Nullable * _Nullable)outTitle
+                  outArtist:(NSString * _Nullable * _Nullable)outArtist {
+    if (![rawArtist isKindOfClass:[NSString class]] || rawArtist.length == 0) {
+        return NO;
+    }
+    // AMLyrics formats MPNowPlayingContentItem.trackArtistName as "<title> — <artist>"
+    // using U+2014 EM DASH surrounded by single ASCII spaces.
+    NSString *separator = @" \u2014 ";
+    NSRange range = [rawArtist rangeOfString:separator options:NSBackwardsSearch];
+    if (range.location == NSNotFound) {
+        return NO;
+    }
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *left = [[rawArtist substringToIndex:range.location] stringByTrimmingCharactersInSet:ws];
+    NSString *right = [[rawArtist substringFromIndex:NSMaxRange(range)] stringByTrimmingCharactersInSet:ws];
+    if (left.length == 0 || right.length == 0 ||
+        [left isEqualToString:@"(null)"] || [right isEqualToString:@"(null)"]) {
+        return NO;
+    }
+    if (outTitle) {
+        *outTitle = left;
+    }
+    if (outArtist) {
+        *outArtist = right;
+    }
+    return YES;
+}
+
+static TLSongCacheEntry *TLSCMatchEntryByArtistTitle(NSArray<TLSongCacheEntry *> *songs,
+                                                     NSString *artist,
+                                                     NSString *title) {
+    if (title.length == 0 || songs.count == 0) {
+        return nil;
+    }
+    NSString *safeArtist = artist ?: @"";
+    NSString *exactKey = [TLSongCacheManager songIdentityKeyForArtist:safeArtist title:title];
+    if (exactKey.length > 0) {
+        for (TLSongCacheEntry *entry in songs) {
+            if ([entry.songKey isEqualToString:exactKey]) {
+                return entry;
+            }
+        }
+    }
+    NSString *titleOnlyKey = [TLSongCacheManager songIdentityKeyForArtist:@"" title:title];
+    if (titleOnlyKey.length == 0) {
+        return nil;
+    }
+    NSMutableArray<TLSongCacheEntry *> *titleMatches = [NSMutableArray array];
+    for (TLSongCacheEntry *entry in songs) {
+        NSString *entryTitleOnly = [TLSongCacheManager songIdentityKeyForArtist:@"" title:entry.title];
+        if ([entryTitleOnly isEqualToString:titleOnlyKey]) {
+            [titleMatches addObject:entry];
+        }
+    }
+    if (titleMatches.count == 1) {
+        return titleMatches.firstObject;
+    }
+    if (titleMatches.count > 1 && safeArtist.length > 0) {
+        NSString *artistNorm = [safeArtist lowercaseString];
+        NSMutableArray<TLSongCacheEntry *> *artistMatches = [NSMutableArray array];
+        for (TLSongCacheEntry *entry in titleMatches) {
+            NSString *entryArtistNorm = [entry.artist lowercaseString];
+            if (entryArtistNorm.length > 0 &&
+                ([entryArtistNorm containsString:artistNorm] ||
+                 [artistNorm containsString:entryArtistNorm])) {
+                [artistMatches addObject:entry];
+            }
+        }
+        if (artistMatches.count == 1) {
+            return artistMatches.firstObject;
+        }
+    }
+    return nil;
+}
+
++ (nullable TLSongCacheEntry *)matchingNowPlayingEntryInSongs:(NSArray<TLSongCacheEntry *> *)songs
+                                               nowPlayingInfo:(nullable NSDictionary *)nowPlayingInfo
+                                           publishedSnapshot:(nullable NSDictionary *)publishedSnapshot {
+    if (songs.count == 0 || ![nowPlayingInfo isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    NSString *npTitle = TLSCString(nowPlayingInfo[@"title"]);
+    NSString *npArtist = TLSCString(nowPlayingInfo[@"artist"]);
+    NSString *npAlbum = TLSCString(nowPlayingInfo[@"album"]);
+    NSString *npID = TLSCString(nowPlayingInfo[@"appleMusicID"]);
+    double npDuration = [nowPlayingInfo[@"duration"] respondsToSelector:@selector(doubleValue)]
+        ? [nowPlayingInfo[@"duration"] doubleValue] : 0;
+
+    if (npTitle.length == 0 && npArtist.length == 0 && npID.length == 0 && npAlbum.length == 0) {
+        return nil;
+    }
+
+    // 1. Standard direct match (no AMLyrics mutation, or unmodified metadata).
+    TLSongCacheEntry *direct = TLSCMatchEntryByArtistTitle(songs, npArtist, npTitle);
+    if (direct) {
+        return direct;
+    }
+
+    NSString *amTitle = nil;
+    NSString *amArtist = nil;
+    BOOL parsedAMLyrics = [self parseAMLyricsArtist:npArtist outTitle:&amTitle outArtist:&amArtist];
+
+    // 2. Cross-verified unpolluted snapshot published by Music.app.
+    if ([publishedSnapshot isKindOfClass:[NSDictionary class]]) {
+        NSString *snapTitle = TLSCString(publishedSnapshot[@"title"]);
+        NSString *snapArtist = TLSCString(publishedSnapshot[@"artist"]);
+        NSString *snapAlbum = TLSCString(publishedSnapshot[@"album"]);
+        NSString *snapID = TLSCString(publishedSnapshot[@"appleMusicID"]);
+        double snapDuration = [publishedSnapshot[@"duration"] respondsToSelector:@selector(doubleValue)]
+            ? [publishedSnapshot[@"duration"] doubleValue] : 0;
+
+        if (snapTitle.length > 0) {
+            BOOL idConflict = npID.length > 0 && snapID.length > 0 && ![npID isEqualToString:snapID];
+            if (!idConflict) {
+                BOOL idMatches = npID.length > 0 && snapID.length > 0 && [npID isEqualToString:snapID];
+                BOOL durationCompatible = (npDuration <= 0 || snapDuration <= 0 ||
+                                           fabs(npDuration - snapDuration) <= 2.5);
+                BOOL albumMatches = npAlbum.length > 0 && snapAlbum.length > 0 &&
+                                    [npAlbum caseInsensitiveCompare:snapAlbum] == NSOrderedSame &&
+                                    durationCompatible;
+                BOOL artistMatches = NO;
+                if (parsedAMLyrics && snapArtist.length > 0 && durationCompatible) {
+                    NSString *amArtistLower = [amArtist lowercaseString];
+                    NSString *snapArtistLower = [snapArtist lowercaseString];
+                    artistMatches = [amArtistLower isEqualToString:snapArtistLower] ||
+                                    [amArtistLower containsString:snapArtistLower] ||
+                                    [snapArtistLower containsString:amArtistLower];
+                }
+                if (idMatches || albumMatches || artistMatches) {
+                    TLSongCacheEntry *snapMatch = TLSCMatchEntryByArtistTitle(songs, snapArtist, snapTitle);
+                    if (snapMatch) {
+                        return snapMatch;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Direct AMLyrics fallback: parse "<Real Title> — <Real Artist>" from trackArtistName.
+    if (parsedAMLyrics) {
+        TLSongCacheEntry *amMatch = TLSCMatchEntryByArtistTitle(songs, amArtist, amTitle);
+        if (amMatch) {
+            return amMatch;
+        }
+    }
+
+    return nil;
 }
 
 + (NSUInteger)clearCacheForArtist:(nullable NSString *)artist

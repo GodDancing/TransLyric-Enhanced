@@ -111,10 +111,13 @@ void TLMatchTrace(NSString *format, ...);
 extern NSString * const TLHostPrefsDomain;
 extern NSString * const TLSnapshotPrefKey;
 extern NSString * const TLMatchDiagnosticsPrefKey;
+extern NSString * const TLNowPlayingSnapshotPrefKey;
 BOOL TLWriteSnapshotToHostPrefs(NSString *text);
 void TLClearHostPrefsSnapshot(void);
 BOOL TLWriteMatchDiagnosticsToHostPrefs(NSString *text);
 NSString * _Nullable TLReadMatchDiagnosticsFromHostPrefs(void);
+BOOL TLWriteNowPlayingSnapshotToHostPrefs(NSDictionary *snapshot);
+NSDictionary * _Nullable TLReadNowPlayingSnapshotFromHostPrefs(void);
 
 // Returns whichever snapshot (file or cfprefs) has the newest "# seq:" line.
 NSString * _Nullable TLReadLatestSnapshot(void);

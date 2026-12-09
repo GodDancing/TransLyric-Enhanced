@@ -11,7 +11,7 @@ iOS tweak，基础来自 `j1ans/TransLyric`，歌词匹配和 TTML 重建参考 
 | --- | --- |
 | 项目名 | TransLyric Enhanced |
 | 维护者 | GodDancing |
-| 版本 | `0.9.3` |
+| 版本 | `1.0.3` |
 | Debian 包 ID | `com.goddancing.translyric` |
 | 设置面板 ID | `com.goddancing.translyricpref` |
 | Tweak | `TransLyricEnhanced.dylib` |
@@ -20,6 +20,18 @@ iOS tweak，基础来自 `j1ans/TransLyric`，歌词匹配和 TTML 重建参考 
 修改包身份时，至少同步检查 `control`、`Shared/TLConstants`、
 `TransLyricPref/Resources/Info.plist`、`TransLyricPref/Resources/Root.plist`、
 PreferenceLoader plist 和两个 `Makefile`。
+
+### 版本号同步清单
+
+每次更新版本号（`X.Y.Z`）时，必须同步检查并更新以下全部位置：
+
+1. `control`：`Version:` 字段
+2. `Shared/TLConstants.m`：`TLModuleVersion`（`Tweak.xm` 的启动诊断日志直接引用该常量，不要硬编码）
+3. `TransLyricPref/Resources/Info.plist`：`CFBundleShortVersionString` 与 `CFBundleVersion`
+4. `README.md`：顶部版本徽章与更新日志
+5. `CLAUDE.md`：上方“固定身份”表格中的版本号
+
+更新完成后，执行全局检索确认仓库中无旧版本号残留（例如 `git grep "<旧版本号>"`）。
 
 ## 环境与构建
 
@@ -40,6 +52,13 @@ make \
 
 构建目标为 iOS 16.5 SDK、最低部署版本 iOS 14.0、`arm64` 和 `arm64e`。Debian 产物输出到
 `packages/`，不得提交。
+
+### 构建方案约束（roothide / rootless）
+
+- 每次在已有版本发布后进行新的代码修改并构建前，**必须先按上方清单递增版本号（如 `1.0.0` → `1.0.1`）再构建**，避免覆盖旧版本的 `.deb` 产物。
+- 日常小版本更新与测试**默认只构建 `roothide`**（`THEOS_PACKAGE_SCHEME=roothide`，即 `Makefile` 默认值）。
+- **只有用户明确要求时**才构建 `rootless`（`THEOS_PACKAGE_SCHEME=rootless`）。
+- `.theos/obj/` 不区分打包方案，在 `roothide` 与 `rootless` 之间切换前后必须执行 `make clean`，避免残留目标文件串链。
 
 ## 主机测试
 

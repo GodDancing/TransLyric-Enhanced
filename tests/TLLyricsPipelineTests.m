@@ -660,6 +660,188 @@ static void TestNoTTMLNegativeCacheAndSongManager(void) {
           firstElapsed, secondElapsed);
 }
 
+static void TestMatchOnlyReceiptsDoNotCreateGhostEntries(void) {
+    NSString *matchesDir = [TLTranslationCacheDirectory() stringByAppendingPathComponent:@"matches"];
+    [NSFileManager.defaultManager createDirectoryAtPath:matchesDir
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:NULL];
+
+    // 1. Standalone unmatched receipt (e.g. Chinese song with no translation)
+    NSDictionary *unmatched = @{
+        @"artist": @"GhostUnmatchedArtist",
+        @"title": @"GhostUnmatchedSong",
+        @"savedAt": @([[NSDate date] timeIntervalSince1970]),
+        @"match": @{@"state": @"unmatched", @"provider": @"qq"},
+    };
+    NSData *unmatchedData = [NSJSONSerialization dataWithJSONObject:unmatched options:0 error:NULL];
+    NSString *unmatchedPath = [matchesDir stringByAppendingPathComponent:@"ghost-unmatched.json"];
+    [unmatchedData writeToFile:unmatchedPath atomically:YES];
+
+    // 2. Standalone alias matched receipt (from legacy cross-region fallback bug)
+    NSDictionary *alias = @{
+        @"artist": @"結束バンド",
+        @"title": @"GhostAliasSong",
+        @"savedAt": @([[NSDate date] timeIntervalSince1970]),
+        @"match": @{@"state": @"matched", @"provider": @"qq", @"id": @"001", @"title": @"GhostAliasSong", @"artist": @"結束バンド"},
+    };
+    NSData *aliasData = [NSJSONSerialization dataWithJSONObject:alias options:0 error:NULL];
+    NSString *aliasPath = [matchesDir stringByAppendingPathComponent:@"ghost-alias.json"];
+    [aliasData writeToFile:aliasPath atomically:YES];
+
+    for (TLSongCacheEntry *entry in [TLSongCacheManager loadAllCachedSongs]) {
+        NSCAssert(![entry.title isEqualToString:@"GhostUnmatchedSong"] &&
+                  ![entry.title isEqualToString:@"GhostAliasSong"],
+                  @"match-only diagnostic receipt must not create standalone cache entry: %@",
+                  entry.title);
+    }
+
+    [NSFileManager.defaultManager removeItemAtPath:unmatchedPath error:NULL];
+    [NSFileManager.defaultManager removeItemAtPath:aliasPath error:NULL];
+    NSLog(@"PASS match-only receipts do not create ghost cache entries");
+}
+
+static void TestScriptCompatibility(void) {
+    NSArray<NSDictionary *> *jpRef = @[
+        @{@"text": @"もう忘れてしまったかな", @"time": @10.0},
+        @{@"text": @"夏の木陰に座ったまま、氷菓を口に放り込んで風を待っていた", @"time": @15.0},
+        @{@"text": @"もう忘れてしまったかな、世の中の全部嘘だらけ", @"time": @20.0},
+    ];
+    NSArray<NSDictionary *> *enCoverWithCredit = @[
+        @{@"text": @"Composed by：ヨルシカ", @"time": @1.0},
+        @{@"text": @"Now, I'm sure there's not a thought in your mind", @"time": @10.0},
+        @{@"text": @"Sitting beneath the summer shade waiting for the breeze to pass us by", @"time": @15.0},
+        @{@"text": @"Everything in this world is just a lie we tell ourselves", @"time": @20.0},
+    ];
+    NSArray<NSDictionary *> *jpMixedOrig = @[
+        @{@"text": @"もう忘れてしまったかな (oh, yeah)", @"time": @10.0},
+        @{@"text": @"夏の木陰に座ったまま waiting for the wind", @"time": @15.0},
+        @{@"text": @"世の中の全部嘘だらけ", @"time": @20.0},
+    ];
+    NSCAssert(!TLTranslationScriptCompatible(jpRef, enCoverWithCredit),
+              @"English cover with tiny kana credit must be rejected for Japanese original");
+    NSCAssert(TLTranslationScriptCompatible(jpRef, jpMixedOrig),
+              @"Japanese/English mixed original must remain compatible");
+
+    NSArray<NSDictionary *> *krRef = @[
+        @{@"text": @"밤하늘에 별이 빛나는 이 순간 너와 함께", @"time": @10.0},
+        @{@"text": @"우리의 이야기는 끝없이 계속될 거야", @"time": @15.0},
+    ];
+    NSCAssert(!TLTranslationScriptCompatible(krRef, enCoverWithCredit),
+              @"English cover must be rejected for Korean original");
+    NSCAssert(!TLTranslationScriptCompatible(enCoverWithCredit, jpRef),
+              @"Japanese cover must be rejected for English original");
+
+    NSArray<NSDictionary *> *zhRef = @[
+        @{@"text": @"如果那天没有遇见你，或许我不会如此想念", @"time": @10.0},
+        @{@"text": @"在人海茫茫之中寻找你留下的微光", @"time": @15.0},
+    ];
+    NSCAssert(!TLTranslationScriptCompatible(zhRef, enCoverWithCredit),
+              @"English cover must be rejected for Chinese original");
+    NSCAssert(!TLTranslationScriptCompatible(zhRef, jpRef),
+              @"Japanese cover must be rejected for Chinese original");
+    NSLog(@"PASS universal script compatibility gate");
+}
+
+static void TestAMLyricsCompatibility(void) {
+    NSString *parsedTitle = nil;
+    NSString *parsedArtist = nil;
+    NSCAssert([TLSongCacheManager parseAMLyricsArtist:@"夜に駆ける \u2014 YOASOBI"
+                                             outTitle:&parsedTitle
+                                            outArtist:&parsedArtist],
+              @"standard AMLyrics trackArtistName must parse");
+    NSCAssert([parsedTitle isEqualToString:@"夜に駆ける"] && [parsedArtist isEqualToString:@"YOASOBI"],
+              @"parsed AMLyrics title/artist mismatch: %@ / %@", parsedTitle, parsedArtist);
+
+    NSCAssert([TLSongCacheManager parseAMLyricsArtist:@"Symphony No. 5 \u2014 Finale \u2014 Beethoven"
+                                             outTitle:&parsedTitle
+                                            outArtist:&parsedArtist],
+              @"title containing em-dash must split on last separator");
+    NSCAssert([parsedTitle isEqualToString:@"Symphony No. 5 \u2014 Finale"] &&
+              [parsedArtist isEqualToString:@"Beethoven"],
+              @"last-separator split mismatch: %@ / %@", parsedTitle, parsedArtist);
+
+    NSCAssert(![TLSongCacheManager parseAMLyricsArtist:@"(null) \u2014 YOASOBI"
+                                              outTitle:NULL
+                                             outArtist:NULL],
+              @"null title placeholder must be rejected");
+    NSCAssert(![TLSongCacheManager parseAMLyricsArtist:@"YOASOBI"
+                                              outTitle:NULL
+                                             outArtist:NULL],
+              @"plain artist without separator must not parse as AMLyrics");
+
+    TLSongCacheEntry *yoru = [[TLSongCacheEntry alloc] init];
+    yoru.title = @"夜に駆ける";
+    yoru.artist = @"YOASOBI";
+    yoru.album = @"THE BOOK";
+    yoru.songKey = [TLSongCacheManager songIdentityKeyForArtist:yoru.artist title:yoru.title];
+
+    TLSongCacheEntry *idol = [[TLSongCacheEntry alloc] init];
+    idol.title = @"アイドル";
+    idol.artist = @"YOASOBI";
+    idol.album = @"THE BOOK 3";
+    idol.songKey = [TLSongCacheManager songIdentityKeyForArtist:idol.artist title:idol.title];
+
+    NSArray<TLSongCacheEntry *> *songs = @[yoru, idol];
+
+    // 1. Standard unmodified MediaRemote metadata.
+    TLSongCacheEntry *m1 = [TLSongCacheManager matchingNowPlayingEntryInSongs:songs
+        nowPlayingInfo:@{@"title": @"アイドル", @"artist": @"YOASOBI"}
+        publishedSnapshot:nil];
+    NSCAssert(m1 == idol, @"standard match must find アイドル");
+
+    // 2. AMLyrics live lyric in title + "<Real Title> — <Real Artist>" in artist (no snapshot).
+    TLSongCacheEntry *m2 = [TLSongCacheManager matchingNowPlayingEntryInSongs:songs
+        nowPlayingInfo:@{
+            @"title": @"沈むように溶けてゆくように",
+            @"artist": @"夜に駆ける \u2014 YOASOBI",
+            @"album": @"THE BOOK",
+            @"appleMusicID": @"1490256993",
+            @"duration": @261.0,
+        }
+        publishedSnapshot:nil];
+    NSCAssert(m2 == yoru, @"AMLyrics artist fallback must find 夜に駆ける");
+
+    // 3. AMLyrics lyric in BOTH title and artist prefix, recovered via cross-verified snapshot.
+    NSDictionary *snapYoru = @{
+        @"title": @"夜に駆ける",
+        @"artist": @"YOASOBI",
+        @"album": @"THE BOOK",
+        @"appleMusicID": @"1490256993",
+        @"duration": @261.0,
+    };
+    TLSongCacheEntry *m3 = [TLSongCacheManager matchingNowPlayingEntryInSongs:songs
+        nowPlayingInfo:@{
+            @"title": @"二人だけの空が広がる夜に",
+            @"artist": @"沈むように溶けてゆくように \u2014 YOASOBI",
+            @"album": @"THE BOOK",
+            @"appleMusicID": @"1490256993",
+            @"duration": @261.0,
+        }
+        publishedSnapshot:snapYoru];
+    NSCAssert(m3 == yoru, @"cross-verified snapshot must recover 夜に駆ける even when artist prefix is lyric");
+
+    // 4. Stale snapshot must be rejected when user switches to a different uncached song.
+    TLSongCacheEntry *m4 = [TLSongCacheManager matchingNowPlayingEntryInSongs:songs
+        nowPlayingInfo:@{
+            @"title": @"Some Lyric Line",
+            @"artist": @"Uncached Song \u2014 Other Artist",
+            @"album": @"Other Album",
+            @"appleMusicID": @"9999999999",
+            @"duration": @200.0,
+        }
+        publishedSnapshot:snapYoru];
+    NSCAssert(m4 == nil, @"stale snapshot must not match when appleMusicID conflicts");
+
+    // 5. Empty MediaRemote (nothing playing) must not pin a stale snapshot.
+    TLSongCacheEntry *m5 = [TLSongCacheManager matchingNowPlayingEntryInSongs:songs
+        nowPlayingInfo:nil
+        publishedSnapshot:snapYoru];
+    NSCAssert(m5 == nil, @"empty MediaRemote must not pin stale snapshot");
+
+    NSLog(@"PASS AMLyrics compatibility parsing and now-playing matching");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         TestDirectory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -671,7 +853,7 @@ int main(int argc, const char **argv) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             @autoreleasepool {
-                TestRace(); TestBuilder(); TestTranslationEvidence(); TestDiagnostics(); TestPrefetchIsolation(); TestPerSongCacheAndOverride(); TestXMLEscapingAndCacheHealing(); TestPlaylistRegressions(); TestNoTTMLNegativeCacheAndSongManager();
+                TestRace(); TestBuilder(); TestTranslationEvidence(); TestDiagnostics(); TestPrefetchIsolation(); TestPerSongCacheAndOverride(); TestXMLEscapingAndCacheHealing(); TestPlaylistRegressions(); TestNoTTMLNegativeCacheAndSongManager(); TestMatchOnlyReceiptsDoNotCreateGhostEntries(); TestScriptCompatibility(); TestAMLyricsCompatibility();
                 if (argc == 3) TestCapturedSong(@(argv[1]),@(argv[2]));
             }
             dispatch_semaphore_signal(done);

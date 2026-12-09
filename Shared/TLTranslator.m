@@ -1297,13 +1297,25 @@ static NSArray<TLTLyricLine *> *TLFetchWithProvider(NSString *artist, NSString *
         TLTLog(@"%@ candidate id=%@ title=«%@» usable=%d translated=%d",
                useNetEase ? @"netease" : @"qq", candidate[@"id"],
                candidate[@"title"], usable, translated);
-        if ([candidate[@"durationNeedsEvidence"] boolValue]) {
-            NSArray *reference = nil;
-            @synchronized (TLStateLock) {
-                reference = TLReferenceLyrics[TLReferenceKey(artist, title)];
+        NSArray *reference = nil;
+        @synchronized (TLStateLock) {
+            reference = TLReferenceLyrics[TLReferenceKey(artist, title)];
+        }
+        NSMutableArray *evidence = nil;
+        if (reference.count > 0 && (usable || [candidate[@"durationNeedsEvidence"] boolValue])) {
+            evidence = [NSMutableArray arrayWithCapacity:lines.count];
+            for (TLTLyricLine *line in lines) {
+                [evidence addObject:@{@"text": line.original ?: @"", @"time": @(line.time)}];
             }
-            NSMutableArray *evidence = [NSMutableArray array];
-            for (TLTLyricLine *line in lines) [evidence addObject:@{@"text":line.original ?: @"", @"time":@(line.time)}];
+        }
+        if (usable && translated && reference.count > 0 &&
+            !TLTranslationScriptCompatible(reference, evidence)) {
+            TLMatchTrace(@"translation.script.reject provider=%@ id=%@ title=«%@»",
+                         useNetEase ? @"netease" : @"qq", candidate[@"id"],
+                         candidate[@"title"]);
+            continue;
+        }
+        if ([candidate[@"durationNeedsEvidence"] boolValue]) {
             BOOL verified = TLTranslationEvidenceMatches(reference, evidence);
             TLMatchTrace(@"translation.evidence provider=%@ id=%@ passed=%d reference=%lu candidate=%lu",
                 useNetEase ? @"netease" : @"qq", candidate[@"id"], verified,
@@ -1311,7 +1323,7 @@ static NSArray<TLTLyricLine *> *TLFetchWithProvider(NSString *artist, NSString *
             if (!verified) continue;
         }
         if (usable && translated) {
-            TLRecordMatchDiagnostics(artist, title, @{
+            NSThread.currentThread.threadDictionary[@"TLTranslationMatchReceipt"] = @{
                 @"state": @"matched",
                 @"provider": useNetEase ? @"netease" : @"qq",
                 @"id": candidate[@"id"] ?: @"",
@@ -1320,7 +1332,7 @@ static NSArray<TLTLyricLine *> *TLFetchWithProvider(NSString *artist, NSString *
                 @"album": candidate[@"album"] ?: @"",
                 @"duration": @([candidate[@"durationMs"] doubleValue] / 1000.0),
                 @"score": candidate[@"score"] ?: @0,
-            });
+            };
             TLMatchTrace(@"hit provider=%@ id=%@ title=«%@» artist=«%@» lines=%lu",
                          useNetEase ? @"netease" : @"qq", candidate[@"id"],
                          candidate[@"title"], candidate[@"artist"],
@@ -1620,8 +1632,8 @@ static NSArray<TLTLyricLine *> *TLFetchTranslations(NSString *artist, NSString *
                      title ?: @"", artist ?: @"", duration);
     }
     TLMatchTrace(@"translations.miss source=%@ title=«%@» artist=«%@»",
-                 source, title ?: @"", artist ?: @"");
-    TLRecordMatchDiagnostics(artist, title, @{
+                 source, originalTitle ?: @"", originalArtist ?: @"");
+    TLRecordMatchDiagnostics(originalArtist, originalTitle, @{
         @"state": @"unmatched",
         @"provider": source ?: @"auto",
     });

@@ -373,6 +373,68 @@ static void TLEnsureMetadataLock(void) {
     });
 }
 
+static BOOL TLIsAMLyricsLoaded(void) {
+    static BOOL checked = NO;
+    static BOOL loaded = NO;
+    if (!checked) {
+        Class itemClass = NSClassFromString(@"MPNowPlayingContentItem");
+        if (itemClass) {
+            loaded = [itemClass instancesRespondToSelector:NSSelectorFromString(@"amlTimerFired:")] ||
+                     [itemClass instancesRespondToSelector:NSSelectorFromString(@"amlTimer")];
+            checked = YES;
+        }
+    }
+    return loaded;
+}
+
+static BOOL TLMetadataSourceIsTrusted(NSString *source) {
+    return [source isEqualToString:@"MPModelSong"] ||
+           [source isEqualToString:@"MPAVItem"];
+}
+
+static void TLPublishCleanNowPlayingSnapshot(NSDictionary *metadata) {
+    if (![metadata isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSString *title = [metadata[@"title"] isKindOfClass:[NSString class]] ? metadata[@"title"] : @"";
+    NSString *artist = [metadata[@"artist"] isKindOfClass:[NSString class]] ? metadata[@"artist"] : @"";
+    if (title.length == 0) {
+        return;
+    }
+    if (TLIsAMLyricsLoaded() && [TLSongCacheManager parseAMLyricsArtist:artist outTitle:NULL outArtist:NULL]) {
+        return;
+    }
+    NSString *appleMusicID = [metadata[@"appleMusicID"] isKindOfClass:[NSString class]] ? metadata[@"appleMusicID"] : @"";
+    NSString *album = [metadata[@"album"] isKindOfClass:[NSString class]] ? metadata[@"album"] : @"";
+    double duration = [metadata[@"duration"] respondsToSelector:@selector(doubleValue)]
+        ? [metadata[@"duration"] doubleValue] : 0;
+
+    NSString *signature = [NSString stringWithFormat:@"%@|%@|%@|%@|%.0f",
+                           appleMusicID, artist, title, album, duration];
+    static NSString *lastPublishedSignature = nil;
+    static dispatch_queue_t publishQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        publishQueue = dispatch_queue_create("com.goddancing.translyric.nowplaying-publish",
+                                             DISPATCH_QUEUE_SERIAL);
+    });
+    NSDictionary *payload = @{
+        @"title": [title copy],
+        @"artist": [artist copy],
+        @"album": [album copy],
+        @"appleMusicID": [appleMusicID copy],
+        @"duration": @(duration),
+        @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
+    };
+    dispatch_async(publishQueue, ^{
+        if ([lastPublishedSignature isEqualToString:signature]) {
+            return;
+        }
+        lastPublishedSignature = signature;
+        TLWriteNowPlayingSnapshotToHostPrefs(payload);
+    });
+}
+
 static BOOL TLMetadataStringMatches(NSString *left, NSString *right) {
     if (left.length == 0 || right.length == 0) {
         return NO;
@@ -397,6 +459,39 @@ static BOOL TLMetadataSnapshotMatches(NSDictionary *snapshot,
         return NO;
     }
     return titleMatches || artistMatches;
+}
+
+static BOOL TLMetadataSnapshotMatchesTrackContext(NSDictionary *snapshot,
+                                                  NSString *appleMusicID,
+                                                  NSString *album,
+                                                  double duration,
+                                                  NSString *parsedArtist) {
+    if (![snapshot isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSString *snapTitle = [snapshot[@"title"] isKindOfClass:[NSString class]] ? snapshot[@"title"] : @"";
+    if (snapTitle.length == 0) {
+        return NO;
+    }
+    NSString *snapID = [snapshot[@"appleMusicID"] isKindOfClass:[NSString class]] ? snapshot[@"appleMusicID"] : @"";
+    if (appleMusicID.length > 0 && snapID.length > 0) {
+        return [appleMusicID isEqualToString:snapID];
+    }
+    double snapDuration = [snapshot[@"duration"] respondsToSelector:@selector(doubleValue)]
+        ? [snapshot[@"duration"] doubleValue] : 0;
+    BOOL durationCompatible = (duration <= 0 || snapDuration <= 0 || fabs(duration - snapDuration) <= 2.5);
+    if (!durationCompatible) {
+        return NO;
+    }
+    NSString *snapAlbum = [snapshot[@"album"] isKindOfClass:[NSString class]] ? snapshot[@"album"] : @"";
+    if (album.length > 0 && snapAlbum.length > 0 && TLMetadataStringMatches(snapAlbum, album)) {
+        return YES;
+    }
+    NSString *snapArtist = [snapshot[@"artist"] isKindOfClass:[NSString class]] ? snapshot[@"artist"] : @"";
+    if (parsedArtist.length > 0 && snapArtist.length > 0 && TLMetadataStringMatches(snapArtist, parsedArtist)) {
+        return YES;
+    }
+    return NO;
 }
 
 /// Seeds the metadata cache from the song model the lyrics controller already
@@ -427,6 +522,7 @@ static void TLPrimeNowPlayingMetadata(NSString *artist, NSString *title,
     TLMetadataSnapshot = snapshot;
     TLMetadataSnapshotAt = [NSDate timeIntervalSinceReferenceDate];
     [TLMetadataLock unlock];
+    TLPublishCleanNowPlayingSnapshot(snapshot);
 }
 
 /// Adds the Apple Music identity fields used by the match diagnostics.
@@ -448,8 +544,10 @@ static void TLPrimeNowPlayingIdentity(NSString *appleMusicID, NSString *album,
     TLMetadataSnapshot = snapshot;
     TLMetadataSnapshotAt = [NSDate timeIntervalSinceReferenceDate];
     [TLMetadataLock unlock];
+    TLPublishCleanNowPlayingSnapshot(snapshot);
 }
 
+static NSDictionary *TLMetadataFromTrackedPlayer(NSString *preferredAppleMusicID);
 static double TLDurationFromTrackedPlayer(NSString *artist, NSString *title,
                                           NSString *appleMusicID);
 
@@ -465,6 +563,21 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     NSDictionary *snapshot = TLMetadataSnapshot;
     NSTimeInterval age = now - TLMetadataSnapshotAt;
     [TLMetadataLock unlock];
+
+    BOOL amLyricsActive = TLIsAMLyricsLoaded();
+
+    // Fast path on the main thread when AMLyrics is active: avoid repeated
+    // reflection into AVQueuePlayer/MPAVItem on every MusicTextContentView
+    // layout pass while the same track is still playing.
+    if (amLyricsActive && [NSThread isMainThread] && snapshot && age < 0.5 &&
+        TLMetadataSourceIsTrusted(snapshot[@"source"])) {
+        NSDictionary *centerInfo = TLNowPlayingFromInfoCenter();
+        NSString *centerID = TLAppleMusicIDFromNowPlayingInfo(centerInfo);
+        NSString *snapID = [snapshot[@"appleMusicID"] isKindOfClass:[NSString class]] ? snapshot[@"appleMusicID"] : @"";
+        if (centerID.length == 0 || snapID.length == 0 || [centerID isEqualToString:snapID]) {
+            return snapshot;
+        }
+    }
 
     NSString *artist = nil;
     NSString *title = nil;
@@ -514,13 +627,64 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     if (![duration isKindOfClass:[NSNumber class]]) {
         duration = @0;
     }
-    if (appleMusicID.length == 0 || ![album isKindOfClass:NSString.class] ||
-        !album.length || [duration doubleValue] <= 0) {
+    if (![album isKindOfClass:[NSString class]]) {
+        album = nil;
+    }
+
+    // AMLyrics overwrites MPNowPlayingContentItem.title with live lyric lines
+    // and rewrites trackArtistName to "<Title> — <Artist>". Only run this
+    // recovery when AMLyrics is actually loaded in Music.app so non-AMLyrics
+    // users are never affected even if a real artist name contains " — ".
+    BOOL sanitizedByAMLyricsGuard = NO;
+    if (amLyricsActive) {
+        NSString *parsedTitle = nil;
+        NSString *parsedArtist = nil;
+        BOOL hasAMLyricsArtist = [TLSongCacheManager parseAMLyricsArtist:artist
+                                                                outTitle:&parsedTitle
+                                                               outArtist:&parsedArtist];
+        NSDictionary *playerMeta = TLMetadataFromTrackedPlayer(appleMusicID);
+        NSString *playerTitle = [playerMeta[@"title"] isKindOfClass:[NSString class]] ? playerMeta[@"title"] : @"";
+        if (playerTitle.length > 0) {
+            title = playerTitle;
+            artist = [playerMeta[@"artist"] isKindOfClass:[NSString class]] ? playerMeta[@"artist"] : @"";
+            if (album.length == 0 && [playerMeta[@"album"] isKindOfClass:[NSString class]] &&
+                [playerMeta[@"album"] length] > 0) {
+                album = playerMeta[@"album"];
+            }
+            if (appleMusicID.length == 0 && [playerMeta[@"appleMusicID"] isKindOfClass:[NSString class]] &&
+                [playerMeta[@"appleMusicID"] length] > 0) {
+                appleMusicID = playerMeta[@"appleMusicID"];
+            }
+            if ([duration doubleValue] <= 0 && [playerMeta[@"duration"] doubleValue] > 0) {
+                duration = playerMeta[@"duration"];
+            }
+            source = @"MPAVItem";
+            sanitizedByAMLyricsGuard = YES;
+        } else if (TLMetadataSourceIsTrusted(snapshot[@"source"]) &&
+                   TLMetadataSnapshotMatchesTrackContext(snapshot, appleMusicID, album,
+                                                         duration.doubleValue, parsedArtist)) {
+            title = snapshot[@"title"] ?: @"";
+            artist = snapshot[@"artist"] ?: @"";
+            source = snapshot[@"source"] ?: @"MPModelSong";
+            sanitizedByAMLyricsGuard = YES;
+        } else if (hasAMLyricsArtist) {
+            title = parsedTitle;
+            artist = parsedArtist;
+            source = [source stringByAppendingString:@"-AMLyrics"];
+            sanitizedByAMLyricsGuard = YES;
+        }
+    }
+
+    if (appleMusicID.length == 0 || album.length == 0 || [duration doubleValue] <= 0) {
         NSDictionary *centerInfo = TLNowPlayingFromInfoCenter();
-        if (TLMetadataStringMatches(centerInfo[MPMediaItemPropertyTitle], title) &&
-            TLMetadataStringMatches(centerInfo[MPMediaItemPropertyArtist], artist)) {
-            appleMusicID = TLAppleMusicIDFromNowPlayingInfo(centerInfo) ?: appleMusicID;
-            if (![album isKindOfClass:NSString.class] || !album.length) {
+        NSString *centerID = TLAppleMusicIDFromNowPlayingInfo(centerInfo);
+        BOOL centerSameTrack =
+            (appleMusicID.length > 0 && centerID.length > 0 && [appleMusicID isEqualToString:centerID]) ||
+            (TLMetadataStringMatches(centerInfo[MPMediaItemPropertyTitle], title) &&
+             TLMetadataStringMatches(centerInfo[MPMediaItemPropertyArtist], artist));
+        if (centerSameTrack) {
+            appleMusicID = centerID ?: appleMusicID;
+            if (album.length == 0 && [centerInfo[MPMediaItemPropertyAlbumTitle] isKindOfClass:NSString.class]) {
                 album = centerInfo[MPMediaItemPropertyAlbumTitle];
             }
             if ([duration doubleValue] <= 0) {
@@ -569,7 +733,9 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
 
     [TLMetadataLock lock];
     BOOL empty = title.length == 0 && artist.length == 0;
-    if (!empty) {
+    BOOL shouldOverwriteSnapshot = !empty &&
+        (!amLyricsActive || sanitizedByAMLyricsGuard || !TLMetadataSourceIsTrusted(TLMetadataSnapshot[@"source"]));
+    if (shouldOverwriteSnapshot) {
         TLMetadataSnapshot = result;
         TLMetadataSnapshotAt = now;
     }
@@ -579,6 +745,10 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     NSDictionary *finalResult = empty && snapshot && age <= 30.0
         ? snapshot : result;
     [TLMetadataLock unlock];
+
+    if (!empty && (!amLyricsActive || sanitizedByAMLyricsGuard)) {
+        TLPublishCleanNowPlayingSnapshot(finalResult);
+    }
     return finalResult;
 }
 
@@ -596,28 +766,10 @@ static void TLLogHook(NSString *lang, BOOL chinese, NSString *mode, NSString *st
      (unsigned long)[ttml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
      (unsigned long)[TLTTML lineCountForTTML:ttml]];
 
-    NSString *artist = nil;
-    NSString *title = nil;
-    NSString *source = @"none";
-
-    NSDictionary *info = TLNowPlayingFromInfoCenter();
-    if (info) {
-        artist = info[MPMediaItemPropertyArtist];
-        title = info[MPMediaItemPropertyTitle];
-        source = @"MPNowPlayingInfoCenter";
-    }
-    if (title.length == 0 && artist.length == 0) {
-        info = TLNowPlayingFromMediaRemote(0.3);
-        if (info) {
-            if (TLNowPlayingArtistKey) {
-                artist = info[(__bridge NSString *)TLNowPlayingArtistKey];
-            }
-            if (TLNowPlayingTitleKey) {
-                title = info[(__bridge NSString *)TLNowPlayingTitleKey];
-            }
-            source = @"MediaRemote";
-        }
-    }
+    NSDictionary *metadata = TLReadNowPlayingMetadata();
+    NSString *artist = metadata[@"artist"];
+    NSString *title = metadata[@"title"];
+    NSString *source = metadata[@"source"] ?: @"none";
 
     [event appendFormat:@" artist=%@ title=%@ source=%@",
      artist ?: @"?", title ?: @"?", source];
@@ -1715,15 +1867,68 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
 
 - (void)setNowPlayingInfo:(NSDictionary *)info {
     %orig;
-    NSString *title = info[MPMediaItemPropertyTitle];
-    NSString *artist = info[MPMediaItemPropertyArtist];
+    NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:[NSString class]]
+        ? info[MPMediaItemPropertyTitle] : nil;
+    NSString *artist = [info[MPMediaItemPropertyArtist] isKindOfClass:[NSString class]]
+        ? info[MPMediaItemPropertyArtist] : nil;
     NSNumber *duration = info[MPMediaItemPropertyPlaybackDuration];
+    double durationSeconds = [duration respondsToSelector:@selector(doubleValue)]
+        ? duration.doubleValue : 0;
+    NSString *appleMusicID = TLAppleMusicIDFromNowPlayingInfo(info);
+    NSString *album = [info[MPMediaItemPropertyAlbumTitle] isKindOfClass:[NSString class]]
+        ? info[MPMediaItemPropertyAlbumTitle] : nil;
+
+    if (title.length == 0 && artist.length == 0 && appleMusicID.length == 0) {
+        return;
+    }
+
+    NSString *source = @"MPNowPlayingInfoCenter.setNowPlayingInfo";
+    if (TLIsAMLyricsLoaded()) {
+        NSString *parsedTitle = nil;
+        NSString *parsedArtist = nil;
+        BOOL hasAMLyricsArtist = [TLSongCacheManager parseAMLyricsArtist:artist
+                                                                outTitle:&parsedTitle
+                                                               outArtist:&parsedArtist];
+        NSDictionary *playerMeta = TLMetadataFromTrackedPlayer(appleMusicID);
+        NSString *playerTitle = [playerMeta[@"title"] isKindOfClass:[NSString class]] ? playerMeta[@"title"] : @"";
+        if (playerTitle.length > 0) {
+            title = playerTitle;
+            artist = [playerMeta[@"artist"] isKindOfClass:[NSString class]] ? playerMeta[@"artist"] : @"";
+            if (durationSeconds <= 0 && [playerMeta[@"duration"] doubleValue] > 0) {
+                durationSeconds = [playerMeta[@"duration"] doubleValue];
+            }
+            if (album.length == 0 && [playerMeta[@"album"] isKindOfClass:[NSString class]]) {
+                album = playerMeta[@"album"];
+            }
+            if (appleMusicID.length == 0 && [playerMeta[@"appleMusicID"] isKindOfClass:[NSString class]]) {
+                appleMusicID = playerMeta[@"appleMusicID"];
+            }
+            source = @"MPAVItem";
+        } else if (hasAMLyricsArtist) {
+            title = parsedTitle;
+            artist = parsedArtist;
+            source = @"MPNowPlayingInfoCenter-AMLyrics";
+        } else {
+            // AMLyrics is active and this update may carry a live lyric line in
+            // title; do not clobber a trusted MPModelSong/MPAVItem snapshot.
+            TLEnsureMetadataLock();
+            [TLMetadataLock lock];
+            BOOL keepExisting = TLMetadataSourceIsTrusted(TLMetadataSnapshot[@"source"]) &&
+                TLMetadataSnapshotMatchesTrackContext(TLMetadataSnapshot, appleMusicID, album,
+                                                      durationSeconds, nil);
+            [TLMetadataLock unlock];
+            if (keepExisting) {
+                if (appleMusicID.length > 0 || album.length > 0) {
+                    TLPrimeNowPlayingIdentity(appleMusicID, album, nil);
+                }
+                return;
+            }
+        }
+    }
+
     if (title.length > 0 || artist.length > 0) {
-        TLPrimeNowPlayingMetadata(artist, title,
-                                  [duration respondsToSelector:@selector(doubleValue)]
-                                      ? duration.doubleValue : 0,
-                                  @"MPNowPlayingInfoCenter.setNowPlayingInfo");
-        TLPrimeNowPlayingIdentity(TLAppleMusicIDFromNowPlayingInfo(info), nil, nil);
+        TLPrimeNowPlayingMetadata(artist, title, durationSeconds, source);
+        TLPrimeNowPlayingIdentity(appleMusicID, album, nil);
     }
 }
 
@@ -3592,7 +3797,7 @@ static void TLInstallViewLayerHooks(void) {
 
     installed = YES;
     [[TLLogStore shared] appendEvent:@"view-hooks installed=YES" body:nil];
-    TLDiag(@"build=0.9.3 artist-title-guard id-first-regional-lookup qrc-req0 unique-duration-bridge retryable-negative-cache intro-dots-precedence interlude-pinned-pair native-height-handoff native-interlude-relayout no-interlude-frame-writes bounded-seek-engine-probes inactive-animator-gate-recovery");
+    TLDiag(@"build=%@ artist-title-guard id-first-regional-lookup qrc-req0 unique-duration-bridge retryable-negative-cache intro-dots-precedence interlude-pinned-pair native-height-handoff native-interlude-relayout no-interlude-frame-writes bounded-seek-engine-probes inactive-animator-gate-recovery", TLModuleVersion);
     NSLog(@"[TransLyricEnhanced] view-layer hooks installed");
 }
 
@@ -4437,6 +4642,103 @@ static NSDictionary *TLExtractTrackMetadata(id mpItem, AVPlayerItem *playerItem)
         @"duration": @(duration),
         @"adamID": @(adamID),
     };
+}
+
+static NSDictionary *TLMetadataFromTrackedPlayer(NSString *preferredAppleMusicID) {
+    TLEnsureQueuePrefetchState();
+    NSMutableArray<AVPlayerItem *> *orderedItems = [NSMutableArray array];
+    NSMutableArray<NSArray *> *mappedPairs = [NSMutableArray array];
+
+    [TLPrefetchStateLock lock];
+    AVQueuePlayer *activePlayer = TLActiveMusicQueuePlayer;
+    NSArray<AVQueuePlayer *> *players = TLTrackedQueuePlayers.allObjects ?: @[];
+    for (AVPlayerItem *key in TLPlayerItemMPItemMap) {
+        id mp = [TLPlayerItemMPItemMap objectForKey:key];
+        if (key && mp) {
+            [mappedPairs addObject:@[key, mp]];
+        }
+    }
+    [TLPrefetchStateLock unlock];
+
+    if (mappedPairs.count == 0) {
+        return nil;
+    }
+
+    if (activePlayer) {
+        @try {
+            AVPlayerItem *current = activePlayer.currentItem;
+            if (current) {
+                [orderedItems addObject:current];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+    for (AVQueuePlayer *player in players) {
+        if (player == activePlayer) {
+            continue;
+        }
+        @try {
+            AVPlayerItem *current = player.currentItem;
+            if (current && ![orderedItems containsObject:current]) {
+                [orderedItems addObject:current];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+
+    NSMutableArray<NSArray *> *candidates = [NSMutableArray arrayWithCapacity:mappedPairs.count];
+    for (AVPlayerItem *playerItem in orderedItems) {
+        for (NSArray *pair in mappedPairs) {
+            if (pair[0] == playerItem) {
+                [candidates addObject:pair];
+                break;
+            }
+        }
+    }
+    for (NSArray *pair in mappedPairs) {
+        if (![orderedItems containsObject:pair[0]]) {
+            [candidates addObject:pair];
+        }
+    }
+
+    NSDictionary *currentFallback = nil;
+    for (NSArray *pair in candidates) {
+        AVPlayerItem *playerItem = pair[0];
+        id mpItem = pair[1];
+        NSDictionary *meta = TLExtractTrackMetadata(mpItem, playerItem);
+        NSString *metaTitle = [meta[@"title"] isKindOfClass:[NSString class]] ? meta[@"title"] : @"";
+        if (metaTitle.length == 0) {
+            continue;
+        }
+        long long metaAdamID = [meta[@"adamID"] longLongValue];
+        NSString *metaID = metaAdamID > 0 ? [NSString stringWithFormat:@"%lld", metaAdamID] : @"";
+        NSDictionary *normalized = @{
+            @"title": metaTitle,
+            @"artist": [meta[@"artist"] isKindOfClass:[NSString class]] ? meta[@"artist"] : @"",
+            @"album": [meta[@"album"] isKindOfClass:[NSString class]] ? meta[@"album"] : @"",
+            @"duration": meta[@"duration"] ?: @0,
+            @"appleMusicID": metaID,
+            @"source": @"MPAVItem",
+        };
+        if (preferredAppleMusicID.length > 0 && metaID.length > 0 &&
+            [metaID isEqualToString:preferredAppleMusicID]) {
+            return normalized;
+        }
+        if (!currentFallback && [orderedItems containsObject:playerItem]) {
+            currentFallback = normalized;
+        }
+    }
+
+    // Only use the active currentItem fallback when no preferred ID was given
+    // or the active item does not have a conflicting catalog ID.
+    if (currentFallback) {
+        NSString *fallbackID = currentFallback[@"appleMusicID"];
+        if (preferredAppleMusicID.length == 0 || fallbackID.length == 0 ||
+            [fallbackID isEqualToString:preferredAppleMusicID]) {
+            return currentFallback;
+        }
+    }
+    return nil;
 }
 
 static double TLDurationFromTrackedPlayer(NSString *artist, NSString *title,
@@ -5612,58 +5914,72 @@ static CGSize TLMusicTextSizeThatFits(id self, SEL _cmd, CGSize size) {
         NSString *title = metadata[@"title"];
         double duration = [metadata[@"duration"] doubleValue];
 
-        // Ignore anything already appended by an earlier measurement pass;
-        // the translation lookup must use the original lyric line.
-        NSString *lookupText = text;
-        NSRange newline = [lookupText rangeOfString:@"\n"];
-        if (newline.location != NSNotFound) {
-            lookupText = [lookupText substringToIndex:newline.location];
-        }
-
-        NSString *translation = [TLTranslator translationForOriginalLine:lookupText
-                                                                  artist:artist
-                                                                   title:title
-                                                                duration:duration];
-        lookupSeconds = CACurrentMediaTime() - started;
-        if (translation.length > 0) {
-            NSAttributedString *translated = TLTranslatedLabelText(source, translation);
-            if (translated) {
-                if ([label isKindOfClass:[UILabel class]]) {
-                    label.numberOfLines = 0;
-                    label.attributedText = translated;
-                }
-                if ([selected isKindOfClass:[UILabel class]]) {
-                    selected.numberOfLines = 0;
-                    selected.attributedText = translated;
-                }
-                TLWriteObjectIvarStrong(self, "attributedText", translated);
-                static unsigned long injectCount = 0;
-                unsigned long inject = __sync_fetch_and_add(&injectCount, 1) + 1;
-                if (inject <= 10) {
-                    TLDiag(@"mtext-inject len=%lu source=%@",
-                           (unsigned long)translated.length,
-                           NSStringFromClass([source class]));
-                }
-            }
+        if (title.length == 0 && artist.length == 0) {
+            // Wait for valid track identity rather than fetching with empty keys.
         } else {
-            // sizeThatFits: runs for every visible line on every layout pass;
-            // without this guard a missing translation would start a fetch
-            // per line and make the lyrics page crawl.
-            static NSTimeInterval lastPrefetch = 0;
-            static NSString *lastPrefetchTitle = nil;
-            NSTimeInterval now = CACurrentMediaTime();
-            BOOL sameSong = [lastPrefetchTitle isEqualToString:title ?: @""];
-            if (!sameSong || now - lastPrefetch > 5.0) {
-                lastPrefetch = now;
-                lastPrefetchTitle = [title copy];
-                [TLTranslator prefetchForArtist:artist title:title duration:duration];
+            // Ignore anything already appended by an earlier measurement pass;
+            // the translation lookup must use the original lyric line.
+            NSString *lookupText = text;
+            NSRange newline = [lookupText rangeOfString:@"\n"];
+            if (newline.location != NSNotFound) {
+                lookupText = [lookupText substringToIndex:newline.location];
             }
-            static unsigned long missCount = 0;
-            unsigned long miss = __sync_fetch_and_add(&missCount, 1) + 1;
-            if (miss <= 6) {
-                TLDiag(@"mtext-miss «%@» title=«%@» artist=«%@» dur=%.1f",
-                       TLClipString(lookupText, 40), TLClipString(title, 40),
-                       TLClipString(artist, 40), duration);
+
+            NSString *translation = [TLTranslator translationForOriginalLine:lookupText
+                                                                      artist:artist
+                                                                       title:title
+                                                                    duration:duration];
+            lookupSeconds = CACurrentMediaTime() - started;
+            if (translation.length > 0) {
+                NSAttributedString *translated = TLTranslatedLabelText(source, translation);
+                if (translated) {
+                    if ([label isKindOfClass:[UILabel class]]) {
+                        label.numberOfLines = 0;
+                        label.attributedText = translated;
+                    }
+                    if ([selected isKindOfClass:[UILabel class]]) {
+                        selected.numberOfLines = 0;
+                        selected.attributedText = translated;
+                    }
+                    TLWriteObjectIvarStrong(self, "attributedText", translated);
+                    static unsigned long injectCount = 0;
+                    unsigned long inject = __sync_fetch_and_add(&injectCount, 1) + 1;
+                    if (inject <= 10) {
+                        TLDiag(@"mtext-inject len=%lu source=%@",
+                               (unsigned long)translated.length,
+                               NSStringFromClass([source class]));
+                    }
+                }
+            } else {
+                // sizeThatFits: runs for every visible line on every layout pass;
+                // deduplicate by stable song identity (appleMusicID or normalized
+                // artist+title) so lyric-line updates never re-trigger upstream fetches.
+                static NSTimeInterval lastPrefetch = 0;
+                static NSString *lastPrefetchSongKey = nil;
+                NSTimeInterval now = CACurrentMediaTime();
+                NSString *appleMusicID = [metadata[@"appleMusicID"] isKindOfClass:[NSString class]]
+                    ? metadata[@"appleMusicID"] : @"";
+                NSString *songKey = appleMusicID.length > 0
+                    ? [@"id:" stringByAppendingString:appleMusicID]
+                    : ([TLSongCacheManager songIdentityKeyForArtist:artist title:title] ?: (title ?: @""));
+                BOOL sameSong = songKey.length > 0 && [lastPrefetchSongKey isEqualToString:songKey];
+                if (!sameSong || now - lastPrefetch > 15.0) {
+                    lastPrefetch = now;
+                    lastPrefetchSongKey = [songKey copy];
+                    [TLTranslator prefetchForArtist:artist
+                                              title:title
+                                              album:metadata[@"album"]
+                                       appleMusicID:appleMusicID.length > 0 ? appleMusicID : nil
+                                           duration:duration
+                                         completion:nil];
+                }
+                static unsigned long missCount = 0;
+                unsigned long miss = __sync_fetch_and_add(&missCount, 1) + 1;
+                if (miss <= 6) {
+                    TLDiag(@"mtext-miss «%@» title=«%@» artist=«%@» dur=%.1f",
+                           TLClipString(lookupText, 40), TLClipString(title, 40),
+                           TLClipString(artist, 40), duration);
+                }
             }
         }
     }

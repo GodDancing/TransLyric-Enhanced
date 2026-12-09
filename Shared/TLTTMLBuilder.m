@@ -1261,6 +1261,22 @@ static BOOL TLBLinesMatchEvidence(NSArray<NSDictionary *> *reference,
     return TLTranslationEvidenceMatches(reference, candidateEvidence);
 }
 
+static BOOL TLBLinesMatchScript(NSArray<NSDictionary *> *reference,
+                                NSArray<TLBLine *> *lines) {
+    if (reference.count == 0 || lines.count == 0) {
+        return YES;
+    }
+    NSMutableArray<NSDictionary *> *candidateEvidence =
+        [NSMutableArray arrayWithCapacity:lines.count];
+    for (TLBLine *line in lines) {
+        [candidateEvidence addObject:@{
+            @"text": line.text ?: @"",
+            @"time": @(line.start),
+        }];
+    }
+    return TLTranslationScriptCompatible(reference, candidateEvidence);
+}
+
 static NSArray<TLBLine *> *TLBNetEaseLines(NSString *artist, NSString *title,
                                            double duration, NSTimeInterval timeout,
                                            NSArray<NSDictionary *> *referenceEvidence,
@@ -1311,6 +1327,11 @@ static NSArray<TLBLine *> *TLBNetEaseLines(NSString *artist, NSString *title,
             NSArray<TLBLine *> *lines =
                 TLBNetEaseLyricForID([candidate[@"id"] longLongValue], remaining, outKind);
             if (lines.count >= 2 && TLBHasWords(lines)) {
+                if (referenceEvidence.count > 0 && !TLBLinesMatchScript(referenceEvidence, lines)) {
+                    TLBLog(@"netease script.reject id=%@ title=«%@»",
+                           candidate[@"id"], candidate[@"title"]);
+                    continue;
+                }
                 if ([candidate[@"needsEvidence"] boolValue]) {
                     if (!TLBLinesMatchEvidence(referenceEvidence, lines)) {
                         TLBLog(@"netease evidence.reject id=%@ title=«%@»",
@@ -1571,6 +1592,11 @@ static NSArray<TLBLine *> *TLBQQLines(NSString *artist, NSString *title,
             NSArray<TLBLine *> *lines =
                 TLBQQLyricForCandidate(candidate, remaining, outKind);
             if (lines.count >= 2 && TLBHasWords(lines)) {
+                if (referenceEvidence.count > 0 && !TLBLinesMatchScript(referenceEvidence, lines)) {
+                    TLBLog(@"qq script.reject mid=%@ title=«%@»",
+                           candidate[@"id"], candidate[@"title"]);
+                    continue;
+                }
                 if ([candidate[@"needsEvidence"] boolValue]) {
                     if (!TLBLinesMatchEvidence(referenceEvidence, lines)) {
                         TLBLog(@"qq evidence.reject mid=%@ title=«%@»",

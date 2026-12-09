@@ -3,7 +3,7 @@
 #import <roothide.h>
 
 NSString * const TLPrefDomain = @"com.goddancing.translyricpref";
-NSString * const TLModuleVersion = @"1.0.0";
+NSString * const TLModuleVersion = @"1.0.3";
 
 NSString *TLModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];
@@ -412,6 +412,7 @@ BOOL TLClearTranslationCache(void) {
 NSString * const TLHostPrefsDomain = @"com.apple.Music";
 NSString * const TLSnapshotPrefKey = @"TransLyricEnhancedDebugLogSnapshot";
 NSString * const TLMatchDiagnosticsPrefKey = @"TransLyricEnhancedMatchDiagnostics";
+NSString * const TLNowPlayingSnapshotPrefKey = @"TransLyricEnhancedNowPlayingSnapshot";
 
 static double TLSequenceFromSnapshot(NSString *text) {
     if (text.length == 0) {
@@ -502,6 +503,43 @@ NSString * _Nullable TLReadMatchDiagnosticsFromHostPrefs(void) {
     if (!value) return nil;
     if (CFGetTypeID(value) == CFStringGetTypeID()) {
         return (__bridge_transfer NSString *)value;
+    }
+    CFRelease(value);
+    return nil;
+}
+
+BOOL TLWriteNowPlayingSnapshotToHostPrefs(NSDictionary *snapshot) {
+    if (![snapshot isKindOfClass:[NSDictionary class]] || snapshot.count == 0) {
+        return NO;
+    }
+    NSMutableDictionary *safe = [NSMutableDictionary dictionaryWithCapacity:snapshot.count];
+    for (id key in snapshot) {
+        if (![key isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        id value = snapshot[key];
+        if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSNumber class]]) {
+            safe[key] = value;
+        }
+    }
+    if (safe.count == 0) {
+        return NO;
+    }
+    CFPreferencesSetAppValue((__bridge CFStringRef)TLNowPlayingSnapshotPrefKey,
+                             (__bridge CFPropertyListRef)safe,
+                             (__bridge CFStringRef)TLHostPrefsDomain);
+    return CFPreferencesAppSynchronize((__bridge CFStringRef)TLHostPrefsDomain);
+}
+
+NSDictionary * _Nullable TLReadNowPlayingSnapshotFromHostPrefs(void) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(
+        (__bridge CFStringRef)TLNowPlayingSnapshotPrefKey,
+        (__bridge CFStringRef)TLHostPrefsDomain);
+    if (!value) {
+        return nil;
+    }
+    if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+        return (__bridge_transfer NSDictionary *)value;
     }
     CFRelease(value);
     return nil;

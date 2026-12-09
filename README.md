@@ -11,7 +11,7 @@
 ![platform](https://img.shields.io/badge/platform-iOS%2016.5-2f6f9f)
 ![arch](https://img.shields.io/badge/arch-arm64%20%7C%20arm64e-2f6f9f)
 ![jailbreak](https://img.shields.io/badge/jailbreak-roothide%20%7C%20rootless-4f7f5f)
-![version](https://img.shields.io/badge/version-1.0.0-7a5c9e)
+![version](https://img.shields.io/badge/version-1.0.3-7a5c9e)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2f6f9f)
 
 TransLyric Enhanced 是面向 Apple Music 的越狱歌词增强插件，由 **GodDancing** 维护。项目基于
@@ -27,6 +27,21 @@ Tcrrry-Lyrics-Plugin、Desktop Lyrics 上游链。歌曲匹配评分的基础公
 插件优先使用 Apple Music 官方 TTML 中的中文译文，并在没有官方译文时直接请求网易云音乐和
 QQ 音乐补充中文译文；歌词质量较低时会并发查找可用的逐字时间轴。它不依赖上游的
 `TransLyric_Server`。
+
+## 1.0.3 更新摘要
+
+- **兼容 [AMLyrics](https://github.com/Lessica/AMLyrics)**：当与 [AMLyrics](https://github.com/Lessica/AMLyrics) 同时启用时，优先从 `MPAVItem` / `MPModelSong` 恢复真实曲目元数据并解析 `AMLyrics` 改写的 `<歌名> — <歌手>` 格式，避免每句歌词更新 `title` 后触发重复上游请求、异常匹配或界面卡顿。
+- **修复缓存列表“正在播放”识别**：通过 Music 进程发布的未污染曲目快照（按 `appleMusicID` / 专辑与时长交叉校验）及 `AMLyrics` 歌手格式解析，在启用 `AMLyrics` 时仍可准确置顶并标记当前正在播放的缓存歌曲。
+
+## 1.0.2 更新摘要
+
+- **跨区身份解析提速**：`TLTrackIdentityResolver` 复用共享 `NSURLSession` 长连接、并发查询多区目录并合并同一 `appleMusicID` 的并发请求，降低冷启动首首歌的 2s 超时率并提升跨区曲目原名命中稳定性。
+- **消除单曲专辑名双计分**：`TLIdentitySearch` 在专辑名仅为 `<歌名> - Single/EP` 包装时不再重复计分，防止不同歌手的同名翻唱单曲绕过歌手匹配。
+- **全局文字脚本一致性校验**：在 `TLTTMLBuilder` 与 `TLTranslator` 中统一对比 Apple 原歌词与候选歌词的文字脚本分布，通用拦截跨语种翻唱替换原文（如日/韩/中文原曲被英文翻唱劫持），同时保留混语种原曲。
+
+## 1.0.1 更新摘要
+
+- **修复幽灵缓存条目**：跨区身份解析命中或未命中时统一按原始曲目身份记录诊断回执，不再为日文别名额外落盘 `matches/*.json`；缓存列表不再把仅含诊断回执的记录当成独立的“全都未获取”缓存歌曲显示。
 
 ## 1.0.0 更新摘要
 
@@ -62,7 +77,7 @@ QQ 音乐补充中文译文；歌词质量较低时会并发查找可用的逐�
 | 架构 | `arm64`、`arm64e` |
 | 越狱方案 | `roothide`（默认），支持按需构建 `rootless` |
 | 注入目标 | Apple Music (`com.apple.Music`) |
-| 当前版本 | `1.0.0` |
+| 当前版本 | `1.0.3` |
 | 维护者 | GodDancing |
 
 设置入口位于“设置 → TransLyric Enhanced”。
@@ -111,7 +126,7 @@ make \
   FINALPACKAGE=1 clean package
 ```
 
-产物位于 `packages/` 目录（如 `com.goddancing.translyric_1.0.0_iphoneos-arm64e.deb` 与 `com.goddancing.translyric_1.0.0_iphoneos-arm64.deb`）。
+产物位于 `packages/` 目录（如 `com.goddancing.translyric_1.0.3_iphoneos-arm64e.deb` 与 `com.goddancing.translyric_1.0.3_iphoneos-arm64.deb`）。
 
 ## 安装
 

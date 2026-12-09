@@ -1,17 +1,50 @@
 #import "TLCacheSongsController.h"
+#import "../Shared/TLConstants.h"
 #import "../Shared/TLSongCacheManager.h"
 
 #import <dlfcn.h>
 
 typedef void (*TLCacheMediaRemoteGetNowPlayingInfo)(dispatch_queue_t queue, void (^block)(CFDictionaryRef info));
 
-static NSDictionary<NSString *, NSString *> *TLCacheReadNowPlayingInfo(void) {
+static NSString *TLCacheExtractStoreID(NSDictionary *dict) {
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return @"";
+    }
+    NSArray<NSString *> *keys = @[
+        @"kMRMediaRemoteNowPlayingInfoiTunesStoreIdentifier",
+        @"kMRMediaRemoteNowPlayingInfoStoreIdentifier",
+        @"kMRMediaRemoteNowPlayingInfoPlaybackStoreID",
+        @"kMRMediaRemoteNowPlayingInfoExternalContentIdentifier",
+        @"MPNowPlayingInfoPropertyPlaybackStoreID",
+        @"MPNowPlayingInfoPropertyExternalContentIdentifier",
+    ];
+    for (NSString *key in keys) {
+        id value = dict[key];
+        if ([value isKindOfClass:[NSNumber class]]) {
+            long long num = [value longLongValue];
+            if (num > 0) {
+                return [NSString stringWithFormat:@"%lld", num];
+            }
+        } else if ([value isKindOfClass:[NSString class]]) {
+            NSString *trimmed = [(NSString *)value stringByTrimmingCharactersInSet:
+                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length > 0 && trimmed.longLongValue > 0) {
+                return trimmed;
+            }
+        }
+    }
+    return @"";
+}
+
+static NSDictionary *TLCacheReadNowPlayingInfo(void) {
     if ([NSThread isMainThread]) {
         return nil;
     }
     static TLCacheMediaRemoteGetNowPlayingInfo getNowPlayingInfo = NULL;
     static CFStringRef titleKey = NULL;
     static CFStringRef artistKey = NULL;
+    static CFStringRef albumKey = NULL;
+    static CFStringRef durationKey = NULL;
     static dispatch_queue_t callbackQueue = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -25,11 +58,19 @@ static NSDictionary<NSString *, NSString *> *TLCacheReadNowPlayingInfo(void) {
         getNowPlayingInfo = (TLCacheMediaRemoteGetNowPlayingInfo)dlsym(handle, "MRMediaRemoteGetNowPlayingInfo");
         CFStringRef *titlePtr = (CFStringRef *)dlsym(handle, "kMRMediaRemoteNowPlayingInfoTitle");
         CFStringRef *artistPtr = (CFStringRef *)dlsym(handle, "kMRMediaRemoteNowPlayingInfoArtist");
+        CFStringRef *albumPtr = (CFStringRef *)dlsym(handle, "kMRMediaRemoteNowPlayingInfoAlbum");
+        CFStringRef *durationPtr = (CFStringRef *)dlsym(handle, "kMRMediaRemoteNowPlayingInfoDuration");
         if (titlePtr) {
             titleKey = *titlePtr;
         }
         if (artistPtr) {
             artistKey = *artistPtr;
+        }
+        if (albumPtr) {
+            albumKey = *albumPtr;
+        }
+        if (durationPtr) {
+            durationKey = *durationPtr;
         }
     });
     if (!getNowPlayingInfo || !titleKey) {
@@ -37,73 +78,44 @@ static NSDictionary<NSString *, NSString *> *TLCacheReadNowPlayingInfo(void) {
     }
     __block NSString *title = nil;
     __block NSString *artist = nil;
+    __block NSString *album = nil;
+    __block NSString *appleMusicID = nil;
+    __block NSNumber *duration = nil;
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     getNowPlayingInfo(callbackQueue, ^(CFDictionaryRef info) {
         if (info) {
             NSDictionary *dict = (__bridge NSDictionary *)info;
             id rawTitle = dict[(__bridge NSString *)titleKey];
             id rawArtist = artistKey ? dict[(__bridge NSString *)artistKey] : nil;
+            id rawAlbum = albumKey ? dict[(__bridge NSString *)albumKey] : dict[@"kMRMediaRemoteNowPlayingInfoAlbum"];
+            id rawDuration = durationKey ? dict[(__bridge NSString *)durationKey] : dict[@"kMRMediaRemoteNowPlayingInfoDuration"];
             if ([rawTitle isKindOfClass:[NSString class]]) {
                 title = [rawTitle copy];
             }
             if ([rawArtist isKindOfClass:[NSString class]]) {
                 artist = [rawArtist copy];
             }
+            if ([rawAlbum isKindOfClass:[NSString class]]) {
+                album = [rawAlbum copy];
+            }
+            if ([rawDuration isKindOfClass:[NSNumber class]]) {
+                duration = [rawDuration copy];
+            }
+            appleMusicID = TLCacheExtractStoreID(dict);
         }
         dispatch_semaphore_signal(semaphore);
     });
     dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)));
-    if (title.length == 0) {
+    if (title.length == 0 && artist.length == 0 && appleMusicID.length == 0 && album.length == 0) {
         return nil;
     }
-    return @{@"title": title, @"artist": artist ?: @""};
-}
-
-static TLSongCacheEntry *TLCacheMatchingNowPlayingEntry(NSArray<TLSongCacheEntry *> *songs,
-                                                        NSDictionary<NSString *, NSString *> *np) {
-    NSString *npTitle = np[@"title"];
-    if (npTitle.length == 0 || songs.count == 0) {
-        return nil;
-    }
-    NSString *npArtist = np[@"artist"] ?: @"";
-    NSString *exactKey = [TLSongCacheManager songIdentityKeyForArtist:npArtist title:npTitle];
-    if (exactKey.length > 0) {
-        for (TLSongCacheEntry *entry in songs) {
-            if ([entry.songKey isEqualToString:exactKey]) {
-                return entry;
-            }
-        }
-    }
-    NSString *titleOnlyKey = [TLSongCacheManager songIdentityKeyForArtist:@"" title:npTitle];
-    if (titleOnlyKey.length == 0) {
-        return nil;
-    }
-    NSMutableArray<TLSongCacheEntry *> *titleMatches = [NSMutableArray array];
-    for (TLSongCacheEntry *entry in songs) {
-        NSString *entryTitleOnly = [TLSongCacheManager songIdentityKeyForArtist:@"" title:entry.title];
-        if ([entryTitleOnly isEqualToString:titleOnlyKey]) {
-            [titleMatches addObject:entry];
-        }
-    }
-    if (titleMatches.count == 1) {
-        return titleMatches.firstObject;
-    }
-    if (titleMatches.count > 1 && npArtist.length > 0) {
-        NSString *npArtistNorm = [npArtist lowercaseString];
-        NSMutableArray<TLSongCacheEntry *> *artistMatches = [NSMutableArray array];
-        for (TLSongCacheEntry *entry in titleMatches) {
-            NSString *entryArtistNorm = [entry.artist lowercaseString];
-            if (entryArtistNorm.length > 0 &&
-                ([entryArtistNorm containsString:npArtistNorm] ||
-                 [npArtistNorm containsString:entryArtistNorm])) {
-                [artistMatches addObject:entry];
-            }
-        }
-        if (artistMatches.count == 1) {
-            return artistMatches.firstObject;
-        }
-    }
-    return nil;
+    return @{
+        @"title": title ?: @"",
+        @"artist": artist ?: @"",
+        @"album": album ?: @"",
+        @"appleMusicID": appleMusicID ?: @"",
+        @"duration": duration ?: @0,
+    };
 }
 
 static NSString *TLCacheFormatByteCount(unsigned long long bytes) {
@@ -465,8 +477,11 @@ static void TLCacheAppendSegment(NSMutableAttributedString *output,
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSArray<TLSongCacheEntry *> *loaded = [TLSongCacheManager loadAllCachedSongs];
-        NSDictionary<NSString *, NSString *> *np = TLCacheReadNowPlayingInfo();
-        TLSongCacheEntry *pinned = TLCacheMatchingNowPlayingEntry(loaded, np);
+        NSDictionary *np = TLCacheReadNowPlayingInfo();
+        NSDictionary *snapshot = TLReadNowPlayingSnapshotFromHostPrefs();
+        TLSongCacheEntry *pinned = [TLSongCacheManager matchingNowPlayingEntryInSongs:loaded
+                                                                       nowPlayingInfo:np
+                                                                    publishedSnapshot:snapshot];
         NSString *pinnedKey = pinned.songKey;
         NSArray<TLSongCacheEntry *> *ordered = loaded;
         if (pinned) {

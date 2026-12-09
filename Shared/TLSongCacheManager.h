@@ -31,6 +31,18 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)songIdentityKeyForArtist:(nullable NSString *)artist
                                           title:(nullable NSString *)title;
 
+/// Parses AMLyrics's mutated trackArtistName ("<Title> — <Artist>") back into
+/// the original song title and artist name.
++ (BOOL)parseAMLyricsArtist:(nullable NSString *)rawArtist
+                   outTitle:(NSString * _Nullable * _Nullable)outTitle
+                  outArtist:(NSString * _Nullable * _Nullable)outArtist;
+
+/// Matches the currently playing track against cached entries, handling both
+/// normal MediaRemote metadata and AMLyrics-mutated title/artist fields.
++ (nullable TLSongCacheEntry *)matchingNowPlayingEntryInSongs:(NSArray<TLSongCacheEntry *> *)songs
+                                               nowPlayingInfo:(nullable NSDictionary *)nowPlayingInfo
+                                           publishedSnapshot:(nullable NSDictionary *)publishedSnapshot;
+
 + (NSString *)displayNameForSource:(nullable NSString *)source;
 
 + (NSArray<TLSongCacheEntry *> *)loadAllCachedSongs;
