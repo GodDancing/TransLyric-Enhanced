@@ -11,7 +11,7 @@ iOS tweak，基础来自 `j1ans/TransLyric`，歌词匹配和 TTML 重建参考 
 | --- | --- |
 | 项目名 | TransLyric Enhanced |
 | 维护者 | GodDancing |
-| 版本 | `1.0.3` |
+| 版本 | `1.0.4` |
 | Debian 包 ID | `com.goddancing.translyric` |
 | 设置面板 ID | `com.goddancing.translyricpref` |
 | Tweak | `TransLyricEnhanced.dylib` |
@@ -90,6 +90,7 @@ xcrun swiftc \
 - `Shared/TLTTML`：使用 libxml2 读取、校验和注入译文。
 - `Shared/TLQRC`：QQ QRC 解密与解压。
 - `Shared/TLAppleLyricsSession`：手动配置的 Apple 官方歌词凭据；只写本地 `0600` 文件。
+- `Shared/TLQQSession`：手动配置的 QQ 音乐登录 Cookie（`uin` / `qm_keyst`）与桌面搜索接口请求构造；只写本地 `0600` 文件。
 - `Shared/TLAppleMusicIdentity`：从 Music 模型和播放信息中提取严格校验的歌曲目录 ID。
 - `Shared/TLLyricsRace`、`Shared/TLTranslationEvidence`：并发 provider 竞速与译文证据校验。
 - `Shared/TLDiagnostics`：诊断面板、匹配轨迹和播放诊断快照。

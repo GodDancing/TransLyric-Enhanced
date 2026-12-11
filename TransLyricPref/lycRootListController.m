@@ -1,6 +1,7 @@
 #import "lycRootListController.h"
 #import "TLSourceListController.h"
 #import "TLAppleCredentialsController.h"
+#import "TLQQCredentialsController.h"
 #import "TLCacheSongsController.h"
 
 #import <Foundation/Foundation.h>
@@ -132,6 +133,14 @@ static NSString *TLFormatByteCount(unsigned long long bytes) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
         UINavigationController *navigation = [[UINavigationController alloc]
             initWithRootViewController:[[TLAppleCredentialsController alloc] init]];
+        navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:navigation animated:YES completion:nil];
+        return;
+    }
+    if ([identifier isEqualToString:@"qqCredentialsCell"]) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        UINavigationController *navigation = [[UINavigationController alloc]
+            initWithRootViewController:[[TLQQCredentialsController alloc] init]];
         navigation.modalPresentationStyle = UIModalPresentationFullScreen;
         [self presentViewController:navigation animated:YES completion:nil];
         return;

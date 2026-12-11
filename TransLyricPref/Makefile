@@ -9,7 +9,7 @@ include $(THEOS)/makefiles/common.mk
 
 BUNDLE_NAME = TransLyricEnhancedPref
 
-TransLyricEnhancedPref_FILES = lycRootListController.m TLLogViewController.m TLSourceListController.m TLAppleCredentialsController.m TLCacheSongsController.m ../Shared/TLConstants.m ../Shared/TLAppleLyricsSession.m ../Shared/TLSongCacheManager.m
+TransLyricEnhancedPref_FILES = lycRootListController.m TLLogViewController.m TLSourceListController.m TLAppleCredentialsController.m TLQQCredentialsController.m TLCacheSongsController.m ../Shared/TLConstants.m ../Shared/TLAppleLyricsSession.m ../Shared/TLQQSession.m ../Shared/TLSongCacheManager.m
 TransLyricEnhancedPref_FRAMEWORKS = UIKit Foundation
 TransLyricEnhancedPref_PRIVATE_FRAMEWORKS = Preferences
 TransLyricEnhancedPref_INSTALL_PATH = /Library/PreferenceBundles

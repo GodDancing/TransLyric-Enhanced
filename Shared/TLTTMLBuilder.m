@@ -8,6 +8,7 @@
 #import "TLAlbumResolver.h"
 #import "TLTrackIdentityResolver.h"
 #import "TLAppleLyricsSession.h"
+#import "TLQQSession.h"
 #import "TLAppleMusicIdentity.h"
 #import "TLSongCacheManager.h"
 #import "TLLogStore.h"
@@ -32,7 +33,7 @@ static NSString *TLBActivePlaybackKey;
 static const NSTimeInterval kTLBuilderProviderBudget = 7.0;
 static const NSTimeInterval kTLBuilderProviderJoinTimeout = 8.0;
 static const NSTimeInterval kTLBuilderRequestTimeout = 5.0;
-static const NSTimeInterval kTLBuilderSyncWaitLowQuality = 2.0;
+static const NSTimeInterval kTLBuilderSyncWaitLowQuality = 5.5;
 static dispatch_queue_t TLBProviderQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t onceToken;
@@ -498,37 +499,50 @@ static NSArray<NSDictionary *> *TLBNetEaseSearch(NSString *query, NSUInteger lim
 static NSArray<NSDictionary *> *TLBQQSearch(NSString *query, NSUInteger limit,
                                             NSTimeInterval timeout) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:MAX(0.0, timeout)];
-    NSDictionary *headers = @{
-        @"Referer": @"https://y.qq.com/",
-        @"Accept": @"application/json",
-    };
-    NSString *encoded = TLBURLEncode(query);
-    NSString *url = [NSString stringWithFormat:
-        @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=%lu&w=%@",
-        (unsigned long)limit, encoded];
-    NSTimeInterval remaining = [deadline timeIntervalSinceNow];
-    if (remaining <= 0.2) return @[];
-    id root = TLBJSON(TLBHTTPGet(url, headers, remaining));
     NSArray *songs = nil;
-    id data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
-    if ([data isKindOfClass:[NSDictionary class]]) {
-        id song = ((NSDictionary *)data)[@"song"];
-        if ([song isKindOfClass:[NSDictionary class]]) {
-            songs = ((NSDictionary *)song)[@"list"];
-        }
-    }
-    if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
-        url = [NSString stringWithFormat:
-            @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=%lu&w=%@",
-            (unsigned long)limit, encoded];
-        remaining = [deadline timeIntervalSinceNow];
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        NSTimeInterval remaining = [deadline timeIntervalSinceNow];
         if (remaining <= 0.2) return @[];
-        root = TLBJSON(TLBHTTPGet(url, headers, remaining));
-        data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
+        NSMutableURLRequest *request = TLQQSessionDesktopSearchRequest(query, limit, cookie, remaining);
+        id root = request ? TLBJSON(TLBHTTP(request, remaining)) : nil;
+        NSInteger topCode = NSIntegerMin;
+        NSInteger reqCode = NSIntegerMin;
+        songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
+        TLBLog(@"qq desktop search query=«%@» top=%ld req=%ld count=%lu",
+               query ?: @"", (long)topCode, (long)reqCode, (unsigned long)songs.count);
+    } else {
+        NSDictionary *headers = @{
+            @"Referer": @"https://y.qq.com/",
+            @"Accept": @"application/json",
+        };
+        NSString *encoded = TLBURLEncode(query);
+        NSString *url = [NSString stringWithFormat:
+            @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=%lu&w=%@",
+            (unsigned long)limit, encoded];
+        NSTimeInterval remaining = [deadline timeIntervalSinceNow];
+        if (remaining <= 0.2) return @[];
+        id root = TLBJSON(TLBHTTPGet(url, headers, remaining));
+        id data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
         if ([data isKindOfClass:[NSDictionary class]]) {
             id song = ((NSDictionary *)data)[@"song"];
             if ([song isKindOfClass:[NSDictionary class]]) {
                 songs = ((NSDictionary *)song)[@"list"];
+            }
+        }
+        if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
+            url = [NSString stringWithFormat:
+                @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=%lu&w=%@",
+                (unsigned long)limit, encoded];
+            remaining = [deadline timeIntervalSinceNow];
+            if (remaining <= 0.2) return @[];
+            root = TLBJSON(TLBHTTPGet(url, headers, remaining));
+            data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
+            if ([data isKindOfClass:[NSDictionary class]]) {
+                id song = ((NSDictionary *)data)[@"song"];
+                if ([song isKindOfClass:[NSDictionary class]]) {
+                    songs = ((NSDictionary *)song)[@"list"];
+                }
             }
         }
     }
@@ -541,16 +555,26 @@ static NSArray<NSDictionary *> *TLBQQSearch(NSString *query, NSUInteger limit,
         if (![song isKindOfClass:[NSDictionary class]]) {
             continue;
         }
-        NSString *mid = TLBString(song[@"songmid"]);
-        NSString *title = TLBString(song[@"songname"]);
+        NSString *mid = TLBString(song[@"mid"]);
+        if (mid.length == 0) {
+            mid = TLBString(song[@"songmid"]);
+        }
+        NSString *title = TLBString(song[@"name"]);
+        if (title.length == 0) {
+            title = TLBString(song[@"title"]);
+        }
+        if (title.length == 0) {
+            title = TLBString(song[@"songname"]);
+        }
         if (title.length == 0) {
             title = TLBString(song[@"songorig"]);
         }
         if (mid.length == 0 || title.length == 0) {
             continue;
         }
-        long long songId = [song[@"songid"] respondsToSelector:@selector(longLongValue)]
-            ? [song[@"songid"] longLongValue] : 0;
+        id rawId = song[@"id"] ?: song[@"songid"];
+        long long songId = [rawId respondsToSelector:@selector(longLongValue)]
+            ? [rawId longLongValue] : 0;
         NSMutableArray<NSString *> *names = [NSMutableArray array];
         NSArray *singers = song[@"singer"];
         if ([singers isKindOfClass:[NSArray class]]) {
@@ -1456,6 +1480,10 @@ static NSArray<TLBLine *> *TLBQQLyricForCandidate(NSDictionary *candidate,
     [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) "
                        @"AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
    forHTTPHeaderField:@"User-Agent"];
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        [request setValue:cookie forHTTPHeaderField:@"Cookie"];
+    }
 
     NSData *responseData = TLBHTTP(request, timeout);
     id root = TLBJSON(responseData);
@@ -2942,9 +2970,15 @@ static NSDictionary *TLBPrepareReplacementLookup(NSString *ttml,
     NSDictionary *cachedResult = context[@"cachedResult"];
 
     // A ready word timeline wins immediately. Translation refresh is independent.
+    NSTimeInterval waitStart = [NSDate timeIntervalSinceReferenceDate];
     TLLyricsRace *operation = TLBStartSongOperation(ttml, artist, title, album, appleMusicID,
         resolvedDuration, context[@"key"], context[@"stableKey"], needsWords, refreshOfficial);
     NSDictionary *result = cachedResult ?: [operation waitForResult:lowQuality ? kTLBuilderSyncWaitLowQuality : 1.5 grace:0.25];
+    double waitedMs = ([NSDate timeIntervalSinceReferenceDate] - waitStart) * 1000.0;
+    TLBLog(@"wait.done title=«%@» lowQuality=%d cached=%d waitedMs=%.1f finished=%d hasResult=%d provider=%@ official=%d",
+           title ?: @"", lowQuality ? 1 : 0, cachedResult != nil ? 1 : 0, waitedMs,
+           operation.isFinished ? 1 : 0, result != nil ? 1 : 0,
+           result[@"provider"] ?: @"-", [result[@"officialTranslation"] boolValue] ? 1 : 0);
     NSMutableDictionary *status = NSThread.currentThread.threadDictionary[@"TLCurrentTTMLStatus"];
     NSDictionary *providerStates = operation.providerStates;
     status[@"wordRequestState"] = result ? @"ready" : (operation.isFinished ? @"exhausted" : @"pending");

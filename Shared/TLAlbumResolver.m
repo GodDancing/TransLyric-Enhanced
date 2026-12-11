@@ -1,6 +1,7 @@
 #import "TLAlbumResolver.h"
 
 #import "TLConstants.h"
+#import "TLQQSession.h"
 
 #import <CommonCrypto/CommonDigest.h>
 
@@ -242,19 +243,34 @@ static NSArray<NSDictionary *> *TLARNetEaseTracks(long long albumID,
 }
 
 static NSArray<NSDictionary *> *TLARQQAlbumSearch(NSString *query, NSDate *deadline) {
-    NSString *url = [NSString stringWithFormat:
-        @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=10&w=%@",
-        TLARURLEncode(query)];
-    NSDictionary *root = TLARJSON(TLARGET(url, @"https://y.qq.com/", deadline));
-    NSDictionary *data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
-    NSArray *songs = [data isKindOfClass:[NSDictionary class]] ? data[@"song"][@"list"] : nil;
+    NSArray *songs = nil;
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        NSTimeInterval remaining = [deadline timeIntervalSinceNow];
+        NSMutableURLRequest *request = remaining > 0.2
+            ? TLQQSessionDesktopSearchRequest(query, 10, cookie, remaining) : nil;
+        id root = request ? TLARJSON(TLARHTTP(request, deadline)) : nil;
+        songs = TLQQSessionDesktopSearchSongsFromJSON(root, NULL, NULL);
+    } else {
+        NSString *url = [NSString stringWithFormat:
+            @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=10&w=%@",
+            TLARURLEncode(query)];
+        NSDictionary *root = TLARJSON(TLARGET(url, @"https://y.qq.com/", deadline));
+        NSDictionary *data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
+        songs = [data isKindOfClass:[NSDictionary class]] ? data[@"song"][@"list"] : nil;
+    }
     NSMutableArray *result = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
     for (NSDictionary *song in songs) {
-        NSString *mid = TLARString(song[@"albummid"]);
+        if (![song isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *albumDict = [song[@"album"] isKindOfClass:[NSDictionary class]] ? song[@"album"] : nil;
+        NSString *mid = TLARString(albumDict[@"mid"]);
+        if (mid.length == 0) mid = TLARString(song[@"albummid"]);
+        NSString *name = TLARString(albumDict[@"name"]);
+        if (name.length == 0) name = TLARString(song[@"albumname"]);
         if (mid.length == 0 || [seen containsObject:mid]) continue;
         [seen addObject:mid];
-        [result addObject:@{@"id": mid, @"name": TLARString(song[@"albumname"])}];
+        [result addObject:@{@"id": mid, @"name": name}];
     }
     return result;
 }

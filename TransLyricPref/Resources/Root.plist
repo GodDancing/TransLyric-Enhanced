@@ -139,11 +139,20 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>id</key>
+			<string>qqCredentialsCell</string>
+			<key>label</key>
+			<string>QQ Music Token 设置</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>翻译源</string>
 			<key>footerText</key>
-			<string>优先使用所选平台的逐词歌词。只有两者都没有逐词结果才保留 Apple 原歌词。</string>
+			<string>优先使用所选平台的歌词。只有两者都没有结果才保留 Apple 原歌词。
+快速搜寻会大概率忽略所选的翻译来源先后顺序，仅为速度服务。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -168,6 +177,18 @@
 				<string>网易云</string>
 				<string>QQ</string>
 			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.goddancing.translyricpref</string>
+			<key>key</key>
+			<string>FastTranslationSearch</string>
+			<key>label</key>
+			<string>快速搜寻</string>
 		</dict>
 		<dict>
 			<key>cell</key>

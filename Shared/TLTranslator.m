@@ -7,6 +7,7 @@
 #import "TLAlbumResolver.h"
 #import "TLTrackIdentityResolver.h"
 #import "TLSongCacheManager.h"
+#import "TLQQSession.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -38,6 +39,7 @@ static NSMutableDictionary<NSString *, NSArray<TLTLyricLine *> *> *TLMemoryCache
 /// Duration-independent index: a song fetched with duration 0 can still be
 /// reused when a later caller supplies the real duration, and vice versa.
 static NSMutableDictionary<NSString *, NSArray<TLTLyricLine *> *> *TLDurationlessCache;
+static NSMutableDictionary<NSString *, NSString *> *TLNegativeMemoryCache;
 static NSMutableSet<NSString *> *TLInFlight;
 static NSMutableDictionary<NSString *, NSMutableArray *> *TLCompletionBlocks;
 static NSObject *TLStateLock;
@@ -57,6 +59,7 @@ static NSString *TLNormalize(NSString *value);
 static NSString *TLTitleIdentityKey(NSString *value);
 
 static NSString * const kTLTranslationCacheVersion = @"v5-artist-title-guard";
+static const NSTimeInterval kTLNegativeCacheTTL = 7.0 * 24.0 * 3600.0;
 
 static NSURLSession *TLSharedSession(void) {
     static NSURLSession *session;
@@ -66,7 +69,7 @@ static NSURLSession *TLSharedSession(void) {
             [NSURLSessionConfiguration ephemeralSessionConfiguration];
         configuration.timeoutIntervalForRequest = 8.0;
         configuration.timeoutIntervalForResource = 12.0;
-        configuration.HTTPMaximumConnectionsPerHost = 6;
+        configuration.HTTPMaximumConnectionsPerHost = 10;
         session = [NSURLSession sessionWithConfiguration:configuration];
     });
     return session;
@@ -78,6 +81,7 @@ static void TLEnsureInitialized(void) {
         TLMemoryCache = [NSMutableDictionary dictionary];
         TLReferenceLyrics = [NSMutableDictionary dictionary];
         TLDurationlessCache = [NSMutableDictionary dictionary];
+        TLNegativeMemoryCache = [NSMutableDictionary dictionary];
         TLInFlight = [NSMutableSet set];
         TLCompletionBlocks = [NSMutableDictionary dictionary];
         TLStateLock = [[NSObject alloc] init];
@@ -1064,22 +1068,35 @@ static NSArray<TLTLyricLine *> *TLNetEaseLyrics(long long songId) {
 }
 
 static NSArray<NSDictionary *> *TLQQSearch(NSString *query, NSUInteger limit) {
-    NSDictionary *headers = @{
-        @"Referer": @"https://y.qq.com/",
-        @"Accept": @"application/json",
-    };
-    NSString *encoded = TLURLEncode(query);
-    NSString *url = [NSString stringWithFormat:
-        @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=%lu&w=%@",
-        (unsigned long)limit, encoded];
-    id root = TLJSON(TLHTTPGet(url, headers));
-    NSArray *songs = TLDictionary(TLDictionary(TLDictionary(root)[@"data"])[@"song"])[@"list"];
-    if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
-        url = [NSString stringWithFormat:
-            @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=%lu&w=%@",
+    NSArray *songs = nil;
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        NSMutableURLRequest *request = TLQQSessionDesktopSearchRequest(query, limit, cookie, 5.0);
+        id root = request ? TLJSON(TLHTTP(request)) : nil;
+        NSInteger topCode = NSIntegerMin;
+        NSInteger reqCode = NSIntegerMin;
+        songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
+        TLMatchTrace(@"qq.desktop.search query=«%@» top=%ld req=%ld count=%lu",
+                     query ?: @"", (long)topCode, (long)reqCode,
+                     (unsigned long)songs.count);
+    } else {
+        NSDictionary *headers = @{
+            @"Referer": @"https://y.qq.com/",
+            @"Accept": @"application/json",
+        };
+        NSString *encoded = TLURLEncode(query);
+        NSString *url = [NSString stringWithFormat:
+            @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=%lu&w=%@",
             (unsigned long)limit, encoded];
-        root = TLJSON(TLHTTPGet(url, headers));
+        id root = TLJSON(TLHTTPGet(url, headers));
         songs = TLDictionary(TLDictionary(TLDictionary(root)[@"data"])[@"song"])[@"list"];
+        if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
+            url = [NSString stringWithFormat:
+                @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=%lu&w=%@",
+                (unsigned long)limit, encoded];
+            root = TLJSON(TLHTTPGet(url, headers));
+            songs = TLDictionary(TLDictionary(TLDictionary(root)[@"data"])[@"song"])[@"list"];
+        }
     }
     if (![songs isKindOfClass:[NSArray class]]) {
         return @[];
@@ -1090,8 +1107,17 @@ static NSArray<NSDictionary *> *TLQQSearch(NSString *query, NSUInteger limit) {
         if (![song isKindOfClass:[NSDictionary class]]) {
             continue;
         }
-        NSString *songMid = TLString(song[@"songmid"]);
-        NSString *title = TLString(song[@"songname"]);
+        NSString *songMid = TLString(song[@"mid"]);
+        if (songMid.length == 0) {
+            songMid = TLString(song[@"songmid"]);
+        }
+        NSString *title = TLString(song[@"name"]);
+        if (title.length == 0) {
+            title = TLString(song[@"title"]);
+        }
+        if (title.length == 0) {
+            title = TLString(song[@"songname"]);
+        }
         if (title.length == 0) {
             title = TLString(song[@"songorig"]);
         }
@@ -1152,6 +1178,10 @@ static NSString *TLQQMusicuTranslation(NSString *songMid) {
     [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) "
                        @"AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
    forHTTPHeaderField:@"User-Agent"];
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        [request setValue:cookie forHTTPHeaderField:@"Cookie"];
+    }
 
     id root = TLJSON(TLHTTP(request));
     if (![root isKindOfClass:[NSDictionary class]]) {
@@ -1188,6 +1218,60 @@ static NSString *TLQQMusicuTranslation(NSString *songMid) {
     return decoded.length > 0 ? decoded : nil;
 }
 
+static NSArray<TLTLyricLine *> *TLQQMusicuLyricsFallback(NSString *songMid) {
+    if (songMid.length == 0) {
+        return nil;
+    }
+    NSDictionary *body = @{
+        @"comm": @{@"ct": @11, @"cv": @"1003006", @"v": @"1003006"},
+        @"req": @{
+            @"module": @"music.musichallSong.PlayLyricInfo",
+            @"method": @"GetPlayLyricInfo",
+            @"param": @{
+                @"songMID": songMid,
+                @"songID": @0,
+                @"qrc": @0,
+                @"trans": @1,
+            },
+        },
+    };
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+    if (!payload) {
+        return nil;
+    }
+    NSURL *URL = [NSURL URLWithString:@"https://u.y.qq.com/cgi-bin/musicu.fcg"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 3.5;
+    request.HTTPBody = payload;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
+    [request setValue:@"QQMusic/2111" forHTTPHeaderField:@"User-Agent"];
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        [request setValue:cookie forHTTPHeaderField:@"Cookie"];
+    }
+    id root = TLJSON(TLHTTP(request));
+    id data = [root isKindOfClass:[NSDictionary class]] ? root[@"req"] : nil;
+    data = [data isKindOfClass:[NSDictionary class]] ? data[@"data"] : nil;
+    if (![data isKindOfClass:[NSDictionary class]]) {
+        TLMatchTrace(@"qq.musicu.lrc mid=%@ no-data", songMid);
+        return nil;
+    }
+    NSString *lyrics = TLHTMLUnescape(TLMaybeBase64Decode(TLString(data[@"lyric"])));
+    NSString *translated = TLHTMLUnescape(TLMaybeBase64Decode(TLString(data[@"trans"])));
+    NSArray<TLTLyricLine *> *original = TLParseLRC(lyrics);
+    if (!TLHasUsableLines(original)) {
+        TLMatchTrace(@"qq.musicu.lrc mid=%@ no-usable-original", songMid);
+        return nil;
+    }
+    NSArray<TLTLyricLine *> *translation = TLParseLRC(translated);
+    NSArray<TLTLyricLine *> *merged = TLMergeTranslation(original, translation);
+    TLMatchTrace(@"qq.musicu.lrc mid=%@ lines=%lu hasTranslation=%d",
+                 songMid, (unsigned long)merged.count, TLHasAnyTranslation(merged));
+    return merged;
+}
+
 static NSArray<TLTLyricLine *> *TLQQLyrics(NSString *songMid) {
     NSString *url = [NSString stringWithFormat:
         @"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg"
@@ -1196,7 +1280,7 @@ static NSArray<TLTLyricLine *> *TLQQLyrics(NSString *songMid) {
     id root = TLJSON(TLHTTPGet(url, @{@"Referer": @"https://y.qq.com/"}));
     if (![root isKindOfClass:[NSDictionary class]]) {
         TLMatchTrace(@"qq.old mid=%@ request-failed", songMid);
-        return nil;
+        return TLQQMusicuLyricsFallback(songMid);
     }
     NSDictionary *dictionary = root;
     NSString *lyrics = TLHTMLUnescape(TLString(dictionary[@"lyric"]));
@@ -1412,16 +1496,172 @@ static NSArray<TLTLyricLine *> *TLFetchWithProvider(NSString *artist, NSString *
     return nil;
 }
 
+static NSArray<NSString *> *TLResolvedTranslationProviders(NSString *artist, NSString *title) {
+    NSString *overrideSource = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
+    if ([overrideSource isEqualToString:@"netease"] || [overrideSource isEqualToString:@"qq"]) {
+        return @[overrideSource];
+    }
+    NSMutableArray<NSString *> *providers = [NSMutableArray array];
+    NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:TLPreferencesPath()];
+    NSArray *order = [preferences isKindOfClass:[NSDictionary class]] ? preferences[@"TranslationSourceOrder"] : nil;
+    if ([order isKindOfClass:[NSArray class]]) {
+        for (id item in order) {
+            if ([item isKindOfClass:[NSString class]] &&
+                ([item isEqualToString:@"netease"] || [item isEqualToString:@"qq"]) &&
+                ![providers containsObject:item]) {
+                [providers addObject:item];
+            }
+        }
+    }
+    if (providers.count == 0) {
+        NSString *preferred = TLTranslationSourcePreference();
+        if ([preferred isEqualToString:@"netease"] || [preferred isEqualToString:@"qq"]) {
+            [providers addObject:preferred];
+        }
+    }
+    for (NSString *fallback in @[@"netease", @"qq"]) {
+        if (![providers containsObject:fallback]) {
+            [providers addObject:fallback];
+        }
+    }
+    return providers;
+}
+
+static NSArray<TLTLyricLine *> *TLRaceTranslationsForIdentities(
+    NSArray<NSDictionary<NSString *, NSString *> *> *identities,
+    NSArray<NSString *> *providers,
+    double duration,
+    NSString *sourceLabel,
+    NSString *logTag) {
+    if (identities.count == 0 || providers.count == 0) {
+        return nil;
+    }
+
+    NSCondition *cond = [[NSCondition alloc] init];
+    NSMutableDictionary<NSNumber *, NSArray<TLTLyricLine *> *> *providerLines = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSDictionary *> *providerReceipts = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSNumber *> *remainingByProvider = [NSMutableDictionary dictionary];
+    __block NSInteger totalRemaining = 0;
+    __block BOOL decided = NO;
+    BOOL fastSearch = TLPreferenceBool(TLKeyFastTranslationSearch, NO);
+
+    dispatch_queue_t raceQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+    for (NSUInteger pIdx = 0; pIdx < providers.count; pIdx++) {
+        remainingByProvider[@(pIdx)] = @(identities.count);
+        totalRemaining += (NSInteger)identities.count;
+    }
+
+    for (NSUInteger pIdx = 0; pIdx < providers.count; pIdx++) {
+        NSString *provider = providers[pIdx];
+        BOOL useNetEase = [provider isEqualToString:@"netease"];
+        for (NSDictionary<NSString *, NSString *> *ident in identities) {
+            NSString *idTitle = ident[@"title"] ?: @"";
+            NSString *idArtist = ident[@"artist"] ?: @"";
+            NSArray<NSDictionary *> *plans = TLSearchPlans(idTitle, idArtist);
+            dispatch_async(raceQueue, ^{
+                @autoreleasepool {
+                    NSArray<TLTLyricLine *> *foundLines = nil;
+                    NSDictionary *foundReceipt = nil;
+                    for (NSDictionary *plan in plans) {
+                        [cond lock];
+                        BOOL skip = decided || providerLines[@(pIdx)] != nil;
+                        [cond unlock];
+                        if (skip) {
+                            break;
+                        }
+                        [NSThread.currentThread.threadDictionary removeObjectForKey:@"TLTranslationMatchReceipt"];
+                        NSArray<TLTLyricLine *> *lines =
+                            TLFetchWithProvider(idArtist, idTitle, duration, plan, useNetEase);
+                        if (lines) {
+                            foundLines = lines;
+                            foundReceipt = [NSThread.currentThread.threadDictionary[@"TLTranslationMatchReceipt"] copy];
+                            break;
+                        }
+                    }
+
+                    [cond lock];
+                    if (foundLines && !providerLines[@(pIdx)]) {
+                        providerLines[@(pIdx)] = foundLines;
+                        if (foundReceipt) {
+                            providerReceipts[@(pIdx)] = foundReceipt;
+                        }
+                        if (pIdx == 0 || fastSearch) {
+                            decided = YES;
+                        }
+                    }
+                    NSInteger left = [remainingByProvider[@(pIdx)] integerValue] - 1;
+                    remainingByProvider[@(pIdx)] = @(MAX(0, left));
+                    totalRemaining = MAX(0, totalRemaining - 1);
+                    [cond broadcast];
+                    [cond unlock];
+                }
+            });
+        }
+    }
+
+    NSDate *secondaryGraceDeadline = nil;
+    NSArray<TLTLyricLine *> *winningLines = nil;
+    NSDictionary *winningReceipt = nil;
+    NSString *winningProvider = nil;
+
+    [cond lock];
+    while (!decided) {
+        if (providerLines[@0]) {
+            decided = YES;
+            break;
+        }
+        if (totalRemaining <= 0) {
+            break;
+        }
+        if (providers.count > 1 && providerLines[@1]) {
+            if (fastSearch || [remainingByProvider[@0] integerValue] <= 0) {
+                decided = YES;
+                break;
+            }
+            if (!secondaryGraceDeadline) {
+                secondaryGraceDeadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+            }
+            if ([secondaryGraceDeadline timeIntervalSinceNow] <= 0) {
+                decided = YES;
+                break;
+            }
+            [cond waitUntilDate:secondaryGraceDeadline];
+            continue;
+        }
+        [cond wait];
+    }
+    decided = YES;
+    for (NSUInteger pIdx = 0; pIdx < providers.count; pIdx++) {
+        if (providerLines[@(pIdx)]) {
+            winningLines = providerLines[@(pIdx)];
+            winningReceipt = providerReceipts[@(pIdx)];
+            winningProvider = providers[pIdx];
+            break;
+        }
+    }
+    [cond unlock];
+
+    if (winningLines) {
+        if (winningReceipt) {
+            NSThread.currentThread.threadDictionary[@"TLTranslationMatchReceipt"] = winningReceipt;
+        }
+        TLMatchTrace(@"%@ source=%@ provider=%@ lines=%lu",
+                     logTag ?: @"translations.hit", sourceLabel ?: @"?",
+                     winningProvider ?: @"?", (unsigned long)winningLines.count);
+    }
+    return winningLines;
+}
+
 static NSArray<TLTLyricLine *> *TLFetchTranslations(NSString *artist, NSString *title,
                                                     NSString *album,
                                                     NSString *appleMusicID,
                                                     double duration) {
     NSString *originalArtist = artist, *originalTitle = title;
     NSString *source = TLEffectiveTranslationSource(originalArtist, originalTitle);
-    BOOL allowNetEase = [source isEqualToString:@"auto"] ||
-                        [source isEqualToString:@"netease"];
-    BOOL allowQQ = [source isEqualToString:@"auto"] ||
-                   [source isEqualToString:@"qq"];
+    NSArray<NSString *> *providers = TLResolvedTranslationProviders(originalArtist, originalTitle);
+    BOOL allowNetEase = [providers containsObject:@"netease"];
+    BOOL allowQQ = [providers containsObject:@"qq"];
 
     NSDictionary *catalogIdentity = nil;
     BOOL hasCatalogDuration = NO;
@@ -1506,69 +1746,37 @@ static NSArray<TLTLyricLine *> *TLFetchTranslations(NSString *artist, NSString *
     }
     @synchronized (TLStateLock) {
         NSArray *reference = TLReferenceLyrics[TLReferenceKey(originalArtist, originalTitle)];
-        if (reference) TLReferenceLyrics[TLReferenceKey(artist, title)] = reference;
-    }
-    NSArray<NSDictionary *> *plans = TLSearchPlans(title, artist);
-    TLMatchTrace(@"translations.begin source=%@ title=«%@» artist=«%@» dur=%.3f plans=%lu",
-                 source, title ?: @"", artist ?: @"", duration,
-                 (unsigned long)plans.count);
-
-    if (allowNetEase) {
-        for (NSDictionary *plan in plans) {
-            NSArray<TLTLyricLine *> *lines =
-                TLFetchWithProvider(artist, title, duration, plan, YES);
-            if (lines) {
-                TLMatchTrace(@"translations.hit source=%@ provider=netease lines=%lu",
-                             source, (unsigned long)lines.count);
-                return lines;
-            }
-        }
-    }
-    if (allowQQ) {
-        for (NSDictionary *plan in plans) {
-            NSArray<TLTLyricLine *> *lines =
-                TLFetchWithProvider(artist, title, duration, plan, NO);
-            if (lines) {
-                TLMatchTrace(@"translations.hit source=%@ provider=qq lines=%lu",
-                             source, (unsigned long)lines.count);
-                return lines;
+        if (reference) {
+            TLReferenceLyrics[TLReferenceKey(artist, title)] = reference;
+            if (fallbackTitle.length > 0 && fallbackArtist.length > 0) {
+                TLReferenceLyrics[TLReferenceKey(fallbackArtist, fallbackTitle)] = reference;
             }
         }
     }
 
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *raceIdentities = [NSMutableArray array];
+    if (title.length > 0 || artist.length > 0) {
+        [raceIdentities addObject:@{@"title": title ?: @"", @"artist": artist ?: @""}];
+    }
     BOOL hasFallbackSearch = fallbackTitle.length > 0 && fallbackArtist.length > 0 &&
         (![[TLTitleIdentityKey(fallbackTitle) lowercaseString]
             isEqualToString:[TLTitleIdentityKey(title) lowercaseString]] ||
          ![[TLNormalize(fallbackArtist) lowercaseString]
             isEqualToString:[TLNormalize(artist) lowercaseString]]);
     if (hasFallbackSearch) {
-        @synchronized (TLStateLock) {
-            NSArray *reference = TLReferenceLyrics[TLReferenceKey(originalArtist, originalTitle)];
-            if (reference) TLReferenceLyrics[TLReferenceKey(fallbackArtist, fallbackTitle)] = reference;
-        }
-        NSArray<NSDictionary *> *fallbackPlans = TLSearchPlans(fallbackTitle, fallbackArtist);
-        if (allowNetEase) {
-            for (NSDictionary *plan in fallbackPlans) {
-                NSArray<TLTLyricLine *> *lines =
-                    TLFetchWithProvider(fallbackArtist, fallbackTitle, duration, plan, YES);
-                if (lines) {
-                    TLMatchTrace(@"translations.fallback.hit source=%@ provider=netease lines=%lu",
-                                 source, (unsigned long)lines.count);
-                    return lines;
-                }
-            }
-        }
-        if (allowQQ) {
-            for (NSDictionary *plan in fallbackPlans) {
-                NSArray<TLTLyricLine *> *lines =
-                    TLFetchWithProvider(fallbackArtist, fallbackTitle, duration, plan, NO);
-                if (lines) {
-                    TLMatchTrace(@"translations.fallback.hit source=%@ provider=qq lines=%lu",
-                                 source, (unsigned long)lines.count);
-                    return lines;
-                }
-            }
-        }
+        [raceIdentities addObject:@{@"title": fallbackTitle, @"artist": fallbackArtist}];
+    }
+
+    TLMatchTrace(@"translations.begin source=%@ providers=[%@] fast=%d identities=%lu title=«%@» artist=«%@» dur=%.3f",
+                 source, [providers componentsJoinedByString:@","],
+                 TLPreferenceBool(TLKeyFastTranslationSearch, NO) ? 1 : 0,
+                 (unsigned long)raceIdentities.count,
+                 title ?: @"", artist ?: @"", duration);
+
+    NSArray<TLTLyricLine *> *raced = TLRaceTranslationsForIdentities(
+        raceIdentities, providers, duration, source, @"translations.hit");
+    if (raced) {
+        return raced;
     }
 
     NSDictionary *identity = (!catalogIdentity ||
@@ -1599,28 +1807,11 @@ static NSArray<TLTLyricLine *> *TLFetchTranslations(NSString *artist, NSString *
             NSArray *reference = TLReferenceLyrics[TLReferenceKey(originalArtist, originalTitle)];
             if (reference) TLReferenceLyrics[TLReferenceKey(identityArtist, identityTitle)] = reference;
         }
-        NSArray<NSDictionary *> *identityPlans = TLSearchPlans(identityTitle, identityArtist);
-        if (allowNetEase) {
-            for (NSDictionary *plan in identityPlans) {
-                NSArray<TLTLyricLine *> *lines =
-                    TLFetchWithProvider(identityArtist, identityTitle, duration, plan, YES);
-                if (lines) {
-                    TLMatchTrace(@"identity.hit provider=netease lines=%lu",
-                                 (unsigned long)lines.count);
-                    return lines;
-                }
-            }
-        }
-        if (allowQQ) {
-            for (NSDictionary *plan in identityPlans) {
-                NSArray<TLTLyricLine *> *lines =
-                    TLFetchWithProvider(identityArtist, identityTitle, duration, plan, NO);
-                if (lines) {
-                    TLMatchTrace(@"identity.hit provider=qq lines=%lu",
-                                 (unsigned long)lines.count);
-                    return lines;
-                }
-            }
+        NSArray<TLTLyricLine *> *localizedLines = TLRaceTranslationsForIdentities(
+            @[@{@"title": identityTitle, @"artist": identityArtist}],
+            providers, duration, source, @"identity.hit");
+        if (localizedLines) {
+            return localizedLines;
         }
         TLMatchTrace(@"identity.miss title=«%@» artist=«%@»",
                      identityTitle, identityArtist);
@@ -1867,6 +2058,109 @@ static void TLWriteDisk(NSString *key, NSArray<TLTLyricLine *> *lines,
     }
 }
 
+static NSString *TLNegativeCachePath(NSString *key) {
+    if (key.length == 0) {
+        return nil;
+    }
+    NSString *dir = [TLTranslationCacheDirectory() stringByAppendingPathComponent:@"no-translation"];
+    if (dir.length == 0) {
+        return nil;
+    }
+    NSData *data = [key dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA1_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return [dir stringByAppendingPathComponent:[hex stringByAppendingPathExtension:@"plist"]];
+}
+
+static BOOL TLHasNegativeCacheMarkerForKey(NSString *key, NSString *source) {
+    if (key.length == 0 || source.length == 0) {
+        return NO;
+    }
+    @synchronized (TLStateLock) {
+        if ([TLNegativeMemoryCache[key] isEqualToString:source]) {
+            return YES;
+        }
+    }
+    NSString *path = TLNegativeCachePath(key);
+    if (path.length == 0) {
+        return NO;
+    }
+    NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![marker isKindOfClass:[NSDictionary class]] ||
+        ![marker[@"noTranslation"] boolValue] ||
+        ![marker[@"source"] isKindOfClass:[NSString class]] ||
+        ![marker[@"source"] isEqualToString:source]) {
+        return NO;
+    }
+    NSTimeInterval createdAt = [marker[@"createdAt"] respondsToSelector:@selector(doubleValue)]
+        ? [marker[@"createdAt"] doubleValue] : 0;
+    if (createdAt <= 0 || [[NSDate date] timeIntervalSince1970] - createdAt > kTLNegativeCacheTTL) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+        return NO;
+    }
+    @synchronized (TLStateLock) {
+        if (TLNegativeMemoryCache.count >= 256) {
+            [TLNegativeMemoryCache removeAllObjects];
+        }
+        TLNegativeMemoryCache[key] = source;
+    }
+    return YES;
+}
+
+static BOOL TLHasNegativeCacheMarker(NSString *key, NSString *durationlessKey, NSString *source) {
+    return TLHasNegativeCacheMarkerForKey(key, source) ||
+        (durationlessKey.length > 0 && ![durationlessKey isEqualToString:key] &&
+         TLHasNegativeCacheMarkerForKey(durationlessKey, source));
+}
+
+static void TLWriteNegativeCacheMarker(NSString *key, NSString *artist, NSString *title,
+                                       double duration, NSString *source) {
+    if (key.length == 0 || source.length == 0) {
+        return;
+    }
+    @synchronized (TLStateLock) {
+        if (TLNegativeMemoryCache.count >= 256) {
+            [TLNegativeMemoryCache removeAllObjects];
+        }
+        TLNegativeMemoryCache[key] = source;
+    }
+    NSString *path = TLNegativeCachePath(key);
+    if (path.length == 0) {
+        return;
+    }
+    [[NSFileManager defaultManager]
+        createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:NULL];
+    NSDictionary *marker = @{
+        @"noTranslation": @YES,
+        @"artist": artist ?: @"",
+        @"title": title ?: @"",
+        @"duration": @(duration),
+        @"source": source,
+        @"createdAt": @([[NSDate date] timeIntervalSince1970]),
+    };
+    [marker writeToFile:path atomically:YES];
+}
+
+static void TLRemoveNegativeCacheMarker(NSString *key) {
+    if (key.length == 0) {
+        return;
+    }
+    @synchronized (TLStateLock) {
+        [TLNegativeMemoryCache removeObjectForKey:key];
+    }
+    NSString *path = TLNegativeCachePath(key);
+    if (path.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    }
+}
+
 static NSArray<TLTLyricLine *> *TLCachedLines(NSString *key) {
     @synchronized (TLStateLock) {
         NSArray<TLTLyricLine *> *cached = TLMemoryCache[key];
@@ -2086,7 +2380,10 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
         return;
     }
 
+    NSString *effectiveSource = TLEffectiveTranslationSource(artist, title);
     BOOL shouldStart = NO;
+    NSUInteger inFlightCount = 0;
+    NSTimeInterval enqueuedAt = [NSDate timeIntervalSinceReferenceDate];
     @synchronized (TLStateLock) {
         NSArray<TLTLyricLine *> *cached = TLMemoryCache[key];
         if (!cached && durationlessKey.length > 0) {
@@ -2096,6 +2393,8 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
             }
         }
         if (cached) {
+            TLTLog(@"prefetch mem-hit title=«%@» dur=%.1f lines=%lu",
+                   title ?: @"", duration, (unsigned long)cached.count);
             if (copiedCompletion) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     copiedCompletion(YES);
@@ -2103,6 +2402,18 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
             }
             return;
         }
+    }
+    if (TLHasNegativeCacheMarker(key, durationlessKey, effectiveSource)) {
+        TLTLog(@"prefetch neg-hit title=«%@» source=%@ dur=%.1f",
+               title ?: @"", effectiveSource ?: @"", duration);
+        if (copiedCompletion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                copiedCompletion(NO);
+            });
+        }
+        return;
+    }
+    @synchronized (TLStateLock) {
         NSMutableArray *waiters = TLCompletionBlocks[key];
         if ([TLInFlight containsObject:key]) {
             if (copiedCompletion) {
@@ -2112,9 +2423,13 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
                 }
                 [waiters addObject:copiedCompletion];
             }
+            TLTLog(@"prefetch join-inflight title=«%@» dur=%.1f waiters=%lu totalInFlight=%lu",
+                   title ?: @"", duration, (unsigned long)waiters.count,
+                   (unsigned long)TLInFlight.count);
             return;
         }
         [TLInFlight addObject:key];
+        inFlightCount = TLInFlight.count;
         waiters = [NSMutableArray array];
         if (copiedCompletion) {
             [waiters addObject:copiedCompletion];
@@ -2126,16 +2441,23 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
         return;
     }
 
-    TLTLog(@"prefetch start source=%@ title=«%@» artist=«%@» dur=%.1f",
-           TLTranslationSourcePreference(), title ?: @"", artist ?: @"", duration);
+    TLTLog(@"prefetch start source=%@ title=«%@» artist=«%@» dur=%.1f totalInFlight=%lu",
+           TLTranslationSourcePreference(), title ?: @"", artist ?: @"", duration,
+           (unsigned long)inFlightCount);
     dispatch_async(TLWorkQueue, ^{
+        NSTimeInterval workStartedAt = [NSDate timeIntervalSinceReferenceDate];
+        double queueDelayMs = (workStartedAt - enqueuedAt) * 1000.0;
         NSArray<TLTLyricLine *> *lines = TLLoadDisk(key);
         if (!lines && durationlessKey.length > 0) {
             lines = TLLoadDisk(durationlessKey);
         }
+        BOOL diskHit = lines != nil;
+        double fetchMs = 0.0;
         if (!lines) {
+            NSTimeInterval fetchStart = [NSDate timeIntervalSinceReferenceDate];
             [NSThread.currentThread.threadDictionary removeObjectForKey:@"TLTranslationMatchReceipt"];
             lines = TLFetchTranslations(artist, title, album, appleMusicID, duration);
+            fetchMs = ([NSDate timeIntervalSinceReferenceDate] - fetchStart) * 1000.0;
             if (lines) {
                 NSDictionary *receipt = NSThread.currentThread.threadDictionary[@"TLTranslationMatchReceipt"];
                 if (receipt) TLRecordMatchDiagnostics(artist, title, receipt);
@@ -2147,9 +2469,21 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
                     ![durationlessKey isEqualToString:key]) {
                     TLWriteDisk(durationlessKey, lines, artist, title, duration, provider);
                 }
+                TLRemoveNegativeCacheMarker(key);
+                if (durationlessKey.length > 0 && ![durationlessKey isEqualToString:key]) {
+                    TLRemoveNegativeCacheMarker(durationlessKey);
+                }
+            } else {
+                TLWriteNegativeCacheMarker(key, artist, title, duration, effectiveSource);
+                if (durationlessKey.length > 0 && ![durationlessKey isEqualToString:key]) {
+                    TLWriteNegativeCacheMarker(durationlessKey, artist, title, duration, effectiveSource);
+                }
+                TLTLog(@"prefetch neg-write title=«%@» source=%@ dur=%.1f",
+                       title ?: @"", effectiveSource ?: @"", duration);
             }
         }
         NSMutableArray *waiters = nil;
+        NSUInteger inFlightLeft = 0;
         if (lines) {
             for (TLTLyricLine *line in lines) {
                 if (line.original.length > 0) {
@@ -2176,21 +2510,30 @@ static NSArray *TLAlignLines(NSArray<TLTLyricLine *> *lines,
             waiters = TLCompletionBlocks[key];
             [TLCompletionBlocks removeObjectForKey:key];
             [TLInFlight removeObject:key];
+            inFlightLeft = TLInFlight.count;
         }
         if (lines) {
             TLInvalidateQueryMemo();
         }
         BOOL ready = lines != nil;
+        NSTimeInterval workDoneAt = [NSDate timeIntervalSinceReferenceDate];
+        double totalMs = (workDoneAt - enqueuedAt) * 1000.0;
         if (waiters.count > 0) {
             NSArray *callbacks = [waiters copy];
+            NSString *cbTitle = [title copy];
             dispatch_async(dispatch_get_main_queue(), ^{
+                double mainDelayMs = ([NSDate timeIntervalSinceReferenceDate] - workDoneAt) * 1000.0;
+                TLTLog(@"prefetch callbacks-fired title=«%@» ready=%d count=%lu mainDelayMs=%.1f",
+                       cbTitle ?: @"", ready ? 1 : 0, (unsigned long)callbacks.count, mainDelayMs);
                 for (void (^block)(BOOL) in callbacks) {
                     block(ready);
                 }
             });
         }
-        TLTLog(@"prefetch %@ lines=%lu",
-               ready ? @"done" : @"miss", (unsigned long)lines.count);
+        TLTLog(@"prefetch %@ title=«%@» lines=%lu diskHit=%d queueMs=%.1f fetchMs=%.1f totalMs=%.1f waiters=%lu inFlightLeft=%lu",
+               ready ? @"done" : @"miss", title ?: @"", (unsigned long)lines.count,
+               diskHit ? 1 : 0, queueDelayMs, fetchMs, totalMs,
+               (unsigned long)waiters.count, (unsigned long)inFlightLeft);
     });
 }
 
@@ -2353,11 +2696,25 @@ static NSString *TLCombinedTranslation(NSString *normalizedTarget,
     return durationlessKey.length > 0 && TLCachedLines(durationlessKey) != nil;
 }
 
++ (BOOL)hasNegativeCacheForArtist:(NSString *)artist
+                            title:(NSString *)title
+                         duration:(double)duration {
+    TLEnsureInitialized();
+    NSString *key = TLCacheKey(artist, title, duration);
+    NSString *durationlessKey = TLDurationlessKey(artist, title);
+    if (key.length == 0 && durationlessKey.length == 0) {
+        return NO;
+    }
+    NSString *effectiveSource = TLEffectiveTranslationSource(artist, title);
+    return TLHasNegativeCacheMarker(key, durationlessKey, effectiveSource);
+}
+
 + (void)clearMemoryCache {
     TLEnsureInitialized();
     @synchronized (TLStateLock) {
         [TLMemoryCache removeAllObjects];
         [TLDurationlessCache removeAllObjects];
+        [TLNegativeMemoryCache removeAllObjects];
         [TLReferenceLyrics removeAllObjects];
     }
     [TLMatchDiagnosticsLock lock];

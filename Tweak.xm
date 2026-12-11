@@ -268,6 +268,17 @@ static BOOL TLReserveTimeLogged = NO;
 /// renderer's display link stops when playback is paused.
 static NSTimer *TLReserveTimer = nil;
 
+static volatile int32_t TLActiveSetTTMLCount = 0;
+static volatile uint64_t TLSetTTMLGeneration = 0;
+static CFTimeInterval TLLastSetTTMLCallAt = 0;
+static CFTimeInterval TLLastSwitchTriggerAt = 0;
+static uint64_t TLSwitchTriggerSeq = 0;
+
+static void TLDecrementActiveSetTTML(int32_t *guard) {
+    (void)guard;
+    __sync_sub_and_fetch(&TLActiveSetTTMLCount, 1);
+}
+
 static void TLDiag(NSString *format, ...) {
     if (!TLDebugLoggingCached()) {
         return;
@@ -286,6 +297,7 @@ static void TLDiag(NSString *format, ...) {
         [message containsString:@"firstplay."] ||
         [message containsString:@"parser."] ||
         [message containsString:@"setTTML."] ||
+        [message containsString:@"switch."] ||
         [message containsString:@"queue-range"]) {
         TLAppendPreloadLog(message);
     }
@@ -494,6 +506,38 @@ static BOOL TLMetadataSnapshotMatchesTrackContext(NSDictionary *snapshot,
     return NO;
 }
 
+/// Strips AMLyrics' "<title> — <artist>" format when AMLyrics is loaded.
+/// Prefers an exact left-to-right "<title> — " prefix match so dashes inside
+/// either the title or the artist name are preserved intact.
+static BOOL TLSanitizeAMLyricsArtistAndTitle(NSString * __strong *artistPtr,
+                                             NSString * __strong *titlePtr) {
+    if (!TLIsAMLyricsLoaded() || !artistPtr) {
+        return NO;
+    }
+    NSString *artist = [*artistPtr isKindOfClass:[NSString class]] ? *artistPtr : @"";
+    NSString *title = (titlePtr && [*titlePtr isKindOfClass:[NSString class]]) ? *titlePtr : @"";
+    if (artist.length == 0) {
+        return NO;
+    }
+    NSString *stripped = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:artist title:title];
+    if (stripped.length > 0) {
+        *artistPtr = stripped;
+        return YES;
+    }
+    NSString *parsedTitle = nil;
+    NSString *parsedArtist = nil;
+    if ([TLSongCacheManager parseAMLyricsArtist:artist
+                                       outTitle:&parsedTitle
+                                      outArtist:&parsedArtist]) {
+        *artistPtr = parsedArtist;
+        if (titlePtr && (title.length == 0 || !TLMetadataStringMatches(title, parsedTitle))) {
+            *titlePtr = parsedTitle;
+        }
+        return YES;
+    }
+    return NO;
+}
+
 /// Seeds the metadata cache from the song model the lyrics controller already
 /// holds. The first lyrics layout can run before MPNowPlayingInfoCenter is
 /// populated, which used to leave the opening lines untranslated.
@@ -502,6 +546,7 @@ static void TLPrimeNowPlayingMetadata(NSString *artist, NSString *title,
     if (title.length == 0 && artist.length == 0) {
         return;
     }
+    TLSanitizeAMLyricsArtistAndTitle(&artist, &title);
     TLEnsureMetadataLock();
     NSDictionary *snapshot = @{
         @"artist": artist ?: @"",
@@ -587,10 +632,29 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     NSString *album = nil;
 
     NSDictionary *info = nil;
+    BOOL resolvedFromPlayerFastPath = NO;
+    if (amLyricsActive && ![NSThread isMainThread]) {
+        NSDictionary *centerInfo = TLNowPlayingFromInfoCenter();
+        NSString *centerID = TLAppleMusicIDFromNowPlayingInfo(centerInfo);
+        NSDictionary *playerMeta = TLMetadataFromTrackedPlayer(centerID);
+        NSString *playerTitle = [playerMeta[@"title"] isKindOfClass:[NSString class]] ? playerMeta[@"title"] : @"";
+        if (playerTitle.length > 0) {
+            title = playerTitle;
+            artist = [playerMeta[@"artist"] isKindOfClass:[NSString class]] ? playerMeta[@"artist"] : @"";
+            album = [playerMeta[@"album"] isKindOfClass:[NSString class]] && [playerMeta[@"album"] length] > 0
+                ? playerMeta[@"album"] : centerInfo[MPMediaItemPropertyAlbumTitle];
+            appleMusicID = [playerMeta[@"appleMusicID"] isKindOfClass:[NSString class]] && [playerMeta[@"appleMusicID"] length] > 0
+                ? playerMeta[@"appleMusicID"] : centerID;
+            duration = [playerMeta[@"duration"] respondsToSelector:@selector(doubleValue)] && [playerMeta[@"duration"] doubleValue] > 0
+                ? playerMeta[@"duration"] : centerInfo[MPMediaItemPropertyPlaybackDuration];
+            source = @"MPAVItem";
+            resolvedFromPlayerFastPath = YES;
+        }
+    }
     // On the background queue used by MPModelLyrics -setTTML:, MediaRemote is
     // the freshest identity during a song transition. Reading the short-lived
     // model snapshot first can combine the new TTML with the previous song.
-    if (![NSThread isMainThread]) {
+    if (!resolvedFromPlayerFastPath && ![NSThread isMainThread]) {
         info = TLNowPlayingFromMediaRemote(0.3);
         if (info) {
             appleMusicID = TLAppleMusicIDFromNowPlayingInfo(info);
@@ -607,7 +671,7 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
             source = @"MediaRemote";
         }
     }
-    if (title.length == 0 && artist.length == 0) {
+    if (!resolvedFromPlayerFastPath && title.length == 0 && artist.length == 0) {
         info = TLNowPlayingFromInfoCenter();
         if (info) {
             appleMusicID = TLAppleMusicIDFromNowPlayingInfo(info) ?: appleMusicID;
@@ -635,8 +699,8 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     // and rewrites trackArtistName to "<Title> — <Artist>". Only run this
     // recovery when AMLyrics is actually loaded in Music.app so non-AMLyrics
     // users are never affected even if a real artist name contains " — ".
-    BOOL sanitizedByAMLyricsGuard = NO;
-    if (amLyricsActive) {
+    BOOL sanitizedByAMLyricsGuard = resolvedFromPlayerFastPath;
+    if (amLyricsActive && !resolvedFromPlayerFastPath) {
         NSString *parsedTitle = nil;
         NSString *parsedArtist = nil;
         BOOL hasAMLyricsArtist = [TLSongCacheManager parseAMLyricsArtist:artist
@@ -668,8 +732,15 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
             source = snapshot[@"source"] ?: @"MPModelSong";
             sanitizedByAMLyricsGuard = YES;
         } else if (hasAMLyricsArtist) {
-            title = parsedTitle;
-            artist = parsedArtist;
+            NSString *sanitizedArtist = artist;
+            NSString *sanitizedTitle = title;
+            if (TLSanitizeAMLyricsArtistAndTitle(&sanitizedArtist, &sanitizedTitle)) {
+                artist = sanitizedArtist;
+                title = sanitizedTitle;
+            } else {
+                title = parsedTitle;
+                artist = parsedArtist;
+            }
             source = [source stringByAppendingString:@"-AMLyrics"];
             sanitizedByAMLyricsGuard = YES;
         }
@@ -742,9 +813,16 @@ NSDictionary *TLReadNowPlayingMetadata(void) {
     // MediaRemote/InfoCenter can briefly publish an empty dictionary when a
     // cached song is resumed. Keep the last confirmed identity available for
     // diagnostics and the TTML builder during that handoff window.
-    NSDictionary *finalResult = empty && snapshot && age <= 30.0
-        ? snapshot : result;
+    BOOL usedEmptyFallback = (empty && snapshot && age <= 30.0);
+    NSDictionary *finalResult = usedEmptyFallback ? snapshot : result;
     [TLMetadataLock unlock];
+
+    if (usedEmptyFallback && ![NSThread isMainThread]) {
+        TLDiag(@"diag.switch.meta-fallback reason=empty-nowplaying age=%.2fs fallbackTitle=«%@» fallbackArtist=«%@» fallbackSource=%@",
+               age, TLClipString(snapshot[@"title"], 32),
+               TLClipString(snapshot[@"artist"], 32),
+               snapshot[@"source"] ?: @"?");
+    }
 
     if (!empty && (!amLyricsActive || sanitizedByAMLyricsGuard)) {
         TLPublishCleanNowPlayingSnapshot(finalResult);
@@ -1507,8 +1585,21 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
 
     static unsigned long setTTMLCallCount = 0;
     unsigned long call = __sync_fetch_and_add(&setTTMLCallCount, 1) + 1;
-    TLDiag(@"setTTML.call n=%lu bytes=%lu lang=%@ mode=%@ strategy=%@ style=%@ lineStyle=%@ hash=%lu",
+    uint64_t myGeneration = __sync_add_and_fetch(&TLSetTTMLGeneration, 1);
+    int32_t activeSetTTML = __sync_add_and_fetch(&TLActiveSetTTMLCount, 1);
+    int32_t activeSetTTMLGuard __attribute__((cleanup(TLDecrementActiveSetTTML))) = activeSetTTML;
+    (void)activeSetTTMLGuard;
+    CFTimeInterval setTTMLCallStart = CACurrentMediaTime();
+    double dtPrevCallMs = TLLastSetTTMLCallAt > 0 ? (setTTMLCallStart - TLLastSetTTMLCallAt) * 1000.0 : -1.0;
+    double dtSwitchMs = TLLastSwitchTriggerAt > 0 ? (setTTMLCallStart - TLLastSwitchTriggerAt) * 1000.0 : -1.0;
+    TLLastSetTTMLCallAt = setTTMLCallStart;
+    TLDiag(@"setTTML.call n=%lu active=%d thread=%@ main=%d dtCallMs=%.1f dtSwitchMs=%.1f bytes=%lu lang=%@ mode=%@ strategy=%@ style=%@ lineStyle=%@ hash=%lu",
            call,
+           activeSetTTML,
+           TLThreadLabel(),
+           [NSThread isMainThread] ? 1 : 0,
+           dtPrevCallMs,
+           dtSwitchMs,
            (unsigned long)[ttml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
            lang ?: @"?",
            settings.mode ?: @"?",
@@ -1566,7 +1657,9 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
             type = TLTranslationTypeNone;
         }
 
+        CFTimeInterval metaReadStart = CACurrentMediaTime();
         NSDictionary *metadata = TLReadNowPlayingMetadata();
+        double metaReadMs = (CACurrentMediaTime() - metaReadStart) * 1000.0;
         NSString *artist = metadata[@"artist"];
         NSString *title = metadata[@"title"];
         BOOL (^TLMetadataMissing)(NSString *, NSString *) = ^BOOL(NSString *a, NSString *t) {
@@ -1604,10 +1697,16 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
                    TLClipString(title, 40));
         }
         double duration = [metadata[@"duration"] doubleValue];
+        double ttmlDurationHint = [TLTTMLBuilder durationHintFromTTML:ttml];
+        double durDiff = (duration > 0 && ttmlDurationHint > 0) ? fabs(duration - ttmlDurationHint) : -1.0;
+        TLDiag(@"diag.switch.meta n=%lu metaMs=%.1f source=%@ id=%@ title=«%@» artist=«%@» dur=%.1f ttmlDur=%.1f durDiff=%.1f",
+               call, metaReadMs, metadata[@"source"] ?: @"?",
+               metadata[@"appleMusicID"] ?: @"-",
+               TLClipString(title, 40), TLClipString(artist, 40),
+               duration, ttmlDurationHint, durDiff);
         if (duration <= 0) {
-            double lyricDuration = [TLTTMLBuilder durationHintFromTTML:ttml];
-            if (lyricDuration > 0) {
-                duration = lyricDuration;
+            if (ttmlDurationHint > 0) {
+                duration = ttmlDurationHint;
                 TLMatchTrace(@"setTTML duration from-ttml=%.3f", duration);
             }
         }
@@ -1615,9 +1714,25 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
         [TLTranslator registerReferenceTTML:ttml artist:artist title:title];
         NSTimeInterval lookupStarted = CACurrentMediaTime();
         dispatch_semaphore_t translationReady = dispatch_semaphore_create(0);
+        __block volatile int32_t setTTMLReturned = 0;
+        __block CFTimeInterval setTTMLReturnedAt = 0;
+        __block BOOL transCallbackFired = NO;
+        __block BOOL transCallbackReady = NO;
+        NSString *cbTitle = [title copy];
+        NSString *cbArtist = [artist copy];
         [TLTranslator prefetchForArtist:artist title:title album:metadata[@"album"]
             appleMusicID:metadata[@"appleMusicID"] duration:duration completion:^(BOOL ready) {
+                CFTimeInterval cbNow = CACurrentMediaTime();
+                transCallbackFired = YES;
+                transCallbackReady = ready;
                 dispatch_semaphore_signal(translationReady);
+                if (__sync_fetch_and_add(&setTTMLReturned, 0) != 0) {
+                    TLDiag(@"diag.switch.late-ready n=%lu ready=%d afterReturnMs=%.1f totalMs=%.1f title=«%@» artist=«%@»",
+                           call, ready ? 1 : 0,
+                           (cbNow - setTTMLReturnedAt) * 1000.0,
+                           (cbNow - lookupStarted) * 1000.0,
+                           TLClipString(cbTitle, 40), TLClipString(cbArtist, 40));
+                }
             }];
         TLMatchTrace(@"setTTML apple id=%@ title=«%@» artist=«%@» album=«%@» track=%@ dur=%.3f source=%@",
                      metadata[@"appleMusicID"] ?: @"?", title ?: @"",
@@ -1646,9 +1761,10 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
         BOOL shouldResolveAppleTranslation =
             [songSourceOverride isEqualToString:@"apple"] ||
             (songSourceOverride.length == 0 && [preferredTTMLSource isEqualToString:@"apple"]);
-        TLDiag(@"firstplay.replace.gate enabled=%d source=%@ override=%@ lowQuality=%d appleID=%d",
-               settings.replaceLowQualityLyrics, preferredTTMLSource,
-               songSourceOverride ?: @"-", lowQualityTTML, hasAppleMusicID);
+        BOOL preBuilderCached = [[TLTTMLBuilder currentReplacementInfo][@"cached"] boolValue];
+        TLDiag(@"firstplay.replace.gate n=%lu enabled=%d source=%@ override=%@ lowQuality=%d appleID=%d preBuilderCached=%d",
+               call, settings.replaceLowQualityLyrics, preferredTTMLSource,
+               songSourceOverride ?: @"-", lowQualityTTML, hasAppleMusicID, preBuilderCached);
         if (shouldResolveAppleTranslation) {
             TLDiag(@"firstplay.official-credentials source=settings bearer=%d media=%d identity=%@",
                    TLAppleLyricsAuthorizationToken().length > 0,
@@ -1740,23 +1856,63 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
             // for a bounded time instead; never block the main thread.
             NSDate *started = [NSDate date];
             BOOL waited = NO;
-            // Provider work and translation started together. Do not stack a
-            // fresh translation timeout after waiting for a word timeline.
-            NSTimeInterval remaining = [[TLTTMLBuilder currentReplacementInfo][@"cached"] boolValue]
-                ? 0 : MAX(0, 3.5 - (CACurrentMediaTime() - lookupStarted));
+            BOOL timedOut = NO;
+            BOOL abortedBySwitch = (__sync_fetch_and_add(&TLSetTTMLGeneration, 0) != myGeneration);
+            // Provider work and translation started together. Skip waiting only
+            // when a recent lookup already confirmed no translation exists for
+            // this song, or a newer setTTML: call has already superseded this
+            // track; a cached word-timed TTML does not mean translation is
+            // absent (it may still be in-flight during rapid track switches).
+            NSDictionary *builderInfo = [TLTTMLBuilder currentReplacementInfo];
+            BOOL builderCached = [builderInfo[@"cached"] boolValue];
+            BOOL transNegCached = [TLTranslator hasNegativeCacheForArtist:artist
+                                                                    title:title
+                                                                 duration:duration];
+            NSTimeInterval elapsedBeforeWait = CACurrentMediaTime() - lookupStarted;
+            NSTimeInterval remaining = (transNegCached || abortedBySwitch)
+                ? 0 : MAX(0, 7.0 - elapsedBeforeWait);
+            NSDictionary *preWaitReceipt = [TLTranslator diagnosticForArtist:artist title:title duration:duration];
+            TLDiag(@"diag.switch.wait-plan n=%lu main=%d builderCached=%d negCached=%d aborted=%d builderProv=%@ elapsedMs=%.1f remainingMs=%.1f transState=%@ cbFired=%d cbReady=%d title=«%@»",
+                   call, [NSThread isMainThread] ? 1 : 0, builderCached ? 1 : 0,
+                   transNegCached ? 1 : 0, abortedBySwitch ? 1 : 0,
+                   builderInfo[@"provider"] ?: @"-",
+                   elapsedBeforeWait * 1000.0, remaining * 1000.0,
+                   preWaitReceipt[@"state"] ?: @"?",
+                   transCallbackFired ? 1 : 0, transCallbackReady ? 1 : 0,
+                   TLClipString(title, 40));
             if (![NSThread isMainThread] && remaining > 0) {
                 waited = YES;
-                dispatch_semaphore_wait(translationReady,
-                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)));
+                CFTimeInterval waitDeadline = CACurrentMediaTime() + remaining;
+                while (YES) {
+                    if (__sync_fetch_and_add(&TLSetTTMLGeneration, 0) != myGeneration) {
+                        abortedBySwitch = YES;
+                        break;
+                    }
+                    NSTimeInterval sliceLeft = waitDeadline - CACurrentMediaTime();
+                    if (sliceLeft <= 0) {
+                        timedOut = YES;
+                        break;
+                    }
+                    NSTimeInterval slice = MIN(sliceLeft, 0.15);
+                    long semResult = dispatch_semaphore_wait(translationReady,
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(slice * NSEC_PER_SEC)));
+                    if (semResult == 0) {
+                        break;
+                    }
+                }
             }
             NSArray *lateTranslations =
                 [TLTranslator translationsForLineTimes:lineTimes
                                                 artist:artist
                                                  title:title
                                               duration:duration];
-            TLDiag(@"firstplay.sync waited=%d ready=%d cached=%d elapsed=%.2f",
-                   waited, lateTranslations != nil, lateTranslations != nil,
-                   -[started timeIntervalSinceNow]);
+            TLDiag(@"firstplay.sync n=%lu waited=%d timedOut=%d aborted=%d cbFired=%d cbReady=%d ready=%d cached=%d elapsed=%.2f totalMs=%.1f title=«%@»",
+                   call, waited, timedOut ? 1 : 0, abortedBySwitch ? 1 : 0,
+                   transCallbackFired ? 1 : 0, transCallbackReady ? 1 : 0,
+                   lateTranslations != nil, lateTranslations != nil,
+                   -[started timeIntervalSinceNow],
+                   (CACurrentMediaTime() - setTTMLCallStart) * 1000.0,
+                   TLClipString(title, 40));
             if (lateTranslations) {
                 TLMatchTrace(@"inject.late.begin lines=%lu translations=%lu",
                              (unsigned long)lineTimes.count,
@@ -1794,6 +1950,13 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
                                          artist, title, metadata[@"appleMusicID"], duration,
                                          [TLTTMLBuilder lastWordTimingProvider],
                                          receipt[@"provider"], missState);
+            setTTMLReturnedAt = CACurrentMediaTime();
+            __sync_lock_test_and_set(&setTTMLReturned, 1);
+            TLDiag(@"diag.switch.fallback-miss n=%lu state=%@ timedOut=%d waited=%d builderCached=%d totalMs=%.1f title=«%@»",
+                   call, missState, timedOut ? 1 : 0, waited ? 1 : 0,
+                   builderCached ? 1 : 0,
+                   (setTTMLReturnedAt - setTTMLCallStart) * 1000.0,
+                   TLClipString(title, 40));
             %orig(ttml);
             return;
         }
@@ -4994,6 +5157,14 @@ static void TLPrefetchTrackMetadata(NSDictionary *meta, NSUInteger slot, TLSetti
 
     NSString *key = TLPrefetchKeyForTrack(adamID, title, artist, duration);
     if (!TLShouldAttemptPrefetchKey(key)) {
+        [TLPrefetchStateLock lock];
+        BOOL inFlight = key.length > 0 && [TLPrefetchInFlightKeys containsObject:key];
+        NSNumber *state = key.length > 0 ? TLPrefetchAttemptState[key] : nil;
+        [TLPrefetchStateLock unlock];
+        TLDiag(@"diag.switch.prefetch-skip slot=%lu reason=%@ adamID=%lld title=«%@»",
+               (unsigned long)slot,
+               inFlight ? @"in-flight" : (state ? (state.doubleValue < 0 ? @"done" : @"cooldown") : @"empty-key"),
+               adamID, TLClipString(title, 40));
         return;
     }
 
@@ -5066,6 +5237,10 @@ static void TLPrefetchTrackMetadata(NSDictionary *meta, NSUInteger slot, TLSetti
                 });
             }];
             [TLStoreLyricsOpQueue addOperation:(NSOperation *)op];
+            TLDiag(@"prefetch.ttml.start slot=%lu adamID=%lld ops=%lu title=«%@»",
+                   (unsigned long)slot, adamID,
+                   (unsigned long)TLStoreLyricsOpQueue.operationCount,
+                   TLClipString(titleCopy, 40));
             return;
         }
     }
@@ -5240,21 +5415,35 @@ static void TLRunQueuePrefetchCheck(NSString *trigger) {
 
 static void TLScheduleQueuePrefetchCheckWithDelay(NSString *trigger, NSTimeInterval delaySeconds) {
     TLEnsureQueuePrefetchState();
+    CFTimeInterval now = CACurrentMediaTime();
     [TLPrefetchStateLock lock];
+    double dtMs = TLLastSwitchTriggerAt > 0 ? (now - TLLastSwitchTriggerAt) * 1000.0 : -1.0;
+    TLLastSwitchTriggerAt = now;
+    uint64_t swSeq = ++TLSwitchTriggerSeq;
     TLPrefetchTriggerReason = [trigger copy];
     TLPrefetchPendingGeneration++;
     uint64_t scheduledGeneration = TLPrefetchPendingGeneration;
     [TLPrefetchStateLock unlock];
 
+    TLDiag(@"diag.switch.queue-sched seq=%llu trigger=%@ dtMs=%.1f gen=%llu delay=%.2f",
+           (unsigned long long)swSeq, trigger ?: @"?", dtMs,
+           (unsigned long long)scheduledGeneration, delaySeconds);
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySeconds * NSEC_PER_SEC)),
                    TLPrefetchWorkQueue, ^{
         @autoreleasepool {
             [TLPrefetchStateLock lock];
-            BOOL stale = (scheduledGeneration != TLPrefetchPendingGeneration);
+            uint64_t latestGeneration = TLPrefetchPendingGeneration;
+            BOOL stale = (scheduledGeneration != latestGeneration);
             NSString *reason = TLPrefetchTriggerReason ?: @"queue";
             [TLPrefetchStateLock unlock];
             if (!stale) {
                 TLRunQueuePrefetchCheck(reason);
+            } else {
+                TLDiag(@"diag.switch.queue-drop gen=%llu latest=%llu trigger=%@",
+                       (unsigned long long)scheduledGeneration,
+                       (unsigned long long)latestGeneration,
+                       trigger ?: @"?");
             }
         }
     });
@@ -5637,6 +5826,7 @@ static void TLLogNowPlayingLyrics(id self, NSString *source) {
             id artistValue = TLGetter(song, @"artist");
             NSString *songArtist = [artistValue isKindOfClass:[NSString class]]
                 ? artistValue : TLGetter(artistValue, @"name");
+            TLSanitizeAMLyricsArtistAndTitle(&songArtist, &songTitle);
             double songDuration = TLResolveSongDuration(
                 TLGetterDouble(song, @"duration"));
             TLPrimeNowPlayingMetadata(songArtist, songTitle, songDuration,
@@ -6116,6 +6306,10 @@ static void TLInstallStaticLyricsHooks(void) {
             @"# TransLyric Enhanced debug log\n# seq: %.3f\n# loaded: %@\n# last_hook: (none)\n# entries: 0\n\n[TransLyricEnhanced] tweak loaded; waiting for MPModelLyrics setTTML:",
             [[NSDate date] timeIntervalSince1970], [NSDate date]];
         TLWriteSnapshotToHostPrefs(loadMarker);
+        TLAppendPreloadLog([NSString stringWithFormat:
+            @"diag.startup version=%@ build=%@ pid=%d amLyrics=%d",
+            TLModuleVersion, TLModuleBuildTimestamp(), (int)getpid(),
+            TLIsAMLyricsLoaded() ? 1 : 0]);
     }
 
     TLDumpLyricClasses();

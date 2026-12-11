@@ -61,6 +61,12 @@ NS_ASSUME_NONNULL_BEGIN
                                 title:(nullable NSString *)title
                              duration:(double)duration;
 
+/// YES when a recent lookup for the current translation source confirmed that
+/// no usable translation exists for this song (memory or disk negative cache).
++ (BOOL)hasNegativeCacheForArtist:(nullable NSString *)artist
+                            title:(nullable NSString *)title
+                         duration:(double)duration;
+
 /// Evicts all in-memory translation, reference TTML, and diagnostic caches.
 + (void)clearMemoryCache;
 

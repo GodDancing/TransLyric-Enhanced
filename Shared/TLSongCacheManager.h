@@ -63,6 +63,12 @@ NS_ASSUME_NONNULL_BEGIN
                             title:(nullable NSString *)title
                         filePaths:(nullable NSArray<NSString *> *)knownPaths;
 
+/// When rawArtist begins with the exact "<title> — " prefix (U+2014 EM DASH)
+/// written by AMLyrics, returns the trailing artist portion; otherwise nil.
+/// Preserves any dashes inside title or artist.
++ (nullable NSString *)stripAMLyricsTitlePrefixFromArtist:(nullable NSString *)rawArtist
+                                                   title:(nullable NSString *)title;
+
 @end
 
 NS_ASSUME_NONNULL_END

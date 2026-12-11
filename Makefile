@@ -16,7 +16,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = TransLyricEnhanced
 
-TransLyricEnhanced_FILES = Tweak.xm Shared/TLDiagnostics.m Shared/TLConstants.m Shared/TLLogStore.m Shared/TLTTML.m Shared/TLTranslator.m Shared/TLTranslationEvidence.m Shared/TLLyricsRace.m Shared/TLTTMLBuilder.m Shared/TLQRC.c Shared/TLAlbumResolver.m Shared/TLTrackIdentityResolver.m Shared/TLAppleLyricsSession.m Shared/TLAppleMusicIdentity.m Shared/TLSongCacheManager.m Shared/TLNativeAnimationInspector.swift
+TransLyricEnhanced_FILES = Tweak.xm Shared/TLDiagnostics.m Shared/TLConstants.m Shared/TLLogStore.m Shared/TLTTML.m Shared/TLTranslator.m Shared/TLTranslationEvidence.m Shared/TLLyricsRace.m Shared/TLTTMLBuilder.m Shared/TLQRC.c Shared/TLAlbumResolver.m Shared/TLTrackIdentityResolver.m Shared/TLAppleLyricsSession.m Shared/TLQQSession.m Shared/TLAppleMusicIdentity.m Shared/TLSongCacheManager.m Shared/TLNativeAnimationInspector.swift
 TransLyricEnhanced_CFLAGS = -fobjc-arc -I$(SYSROOT)/usr/include/libxml2
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
 TransLyricEnhanced_LDFLAGS = -lroothide -lxml2 -lz

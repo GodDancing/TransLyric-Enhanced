@@ -3,7 +3,7 @@
 #import <roothide.h>
 
 NSString * const TLPrefDomain = @"com.goddancing.translyricpref";
-NSString * const TLModuleVersion = @"1.0.3";
+NSString * const TLModuleVersion = @"1.0.4";
 
 NSString *TLModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];
@@ -23,6 +23,7 @@ NSString * const TLKeyNativeInjection = @"NativeInjection";
 NSString * const TLKeyNativeMode = @"NativeMode";
 NSString * const TLKeyViewLayerTranslation = @"ViewLayerTranslation";
 NSString * const TLKeyTranslationSource = @"TranslationSource";
+NSString * const TLKeyFastTranslationSearch = @"FastTranslationSearch";
 NSString * const TLKeyTTMLSource = @"TTMLSource";
 NSString * const TLKeyPreloadUpcoming = @"PreloadUpcoming";
 NSString * const TLKeyPrefetchNextTrackLyrics = @"PrefetchNextTrackLyrics";

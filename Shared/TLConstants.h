@@ -28,6 +28,7 @@ extern NSString * const TLKeyNativeInjection;
 extern NSString * const TLKeyNativeMode;
 extern NSString * const TLKeyViewLayerTranslation;
 extern NSString * const TLKeyTranslationSource;
+extern NSString * const TLKeyFastTranslationSearch;
 extern NSString * const TLKeyTTMLSource;
 extern NSString * const TLKeyPreloadUpcoming;
 extern NSString * const TLKeyPrefetchNextTrackLyrics;

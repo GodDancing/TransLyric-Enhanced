@@ -302,8 +302,11 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             if (![root isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:TLSCString(root[@"artist"])
-                                                                       title:TLSCString(root[@"title"])];
+            NSString *rawTitle = TLSCString(root[@"title"]);
+            NSString *rawArtist = TLSCString(root[@"artist"]);
+            NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist
+                                                                       title:rawTitle];
             if ([fileKey isEqualToString:targetKey]) {
                 [toRemove addObject:path];
             }
@@ -328,8 +331,11 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             if (![root isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:TLSCString(root[@"artist"])
-                                                                       title:TLSCString(root[@"title"])];
+            NSString *rawTitle = TLSCString(root[@"title"]);
+            NSString *rawArtist = TLSCString(root[@"artist"]);
+            NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist
+                                                                       title:rawTitle];
             if ([fileKey isEqualToString:targetKey]) {
                 [toRemove addObject:path];
             }
@@ -346,8 +352,11 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             if (![meta isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:TLSCString(meta[@"artist"])
-                                                                       title:TLSCString(meta[@"title"])];
+            NSString *rawTitle = TLSCString(meta[@"title"]);
+            NSString *rawArtist = TLSCString(meta[@"artist"]);
+            NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist
+                                                                       title:rawTitle];
             if ([fileKey isEqualToString:targetKey]) {
                 [toRemove addObject:metaPath];
                 NSString *ttmlPath = [metaPath substringToIndex:metaPath.length - [@".meta.plist" length]];
@@ -373,6 +382,23 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
                 if ([fm fileExistsAtPath:metaPath]) {
                     [toRemove addObject:metaPath];
                 }
+            }
+        }
+
+        NSString *negDir = [cacheDir stringByAppendingPathComponent:@"no-translation"];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:negDir error:NULL]) {
+            if (![name hasSuffix:@".plist"]) {
+                continue;
+            }
+            NSString *negPath = [negDir stringByAppendingPathComponent:name];
+            NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:negPath];
+            if (![marker isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:TLSCString(marker[@"artist"])
+                                                                       title:TLSCString(marker[@"title"])];
+            if ([fileKey isEqualToString:targetKey]) {
+                [toRemove addObject:negPath];
             }
         }
     }
@@ -446,6 +472,7 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             }
             NSString *title = TLSCString(root[@"title"]);
             NSString *artist = TLSCString(root[@"artist"]);
+            artist = [self stripAMLyricsTitlePrefixFromArtist:artist title:title] ?: artist;
             NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
             if (songKey.length == 0) {
                 continue;
@@ -494,6 +521,7 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             }
             NSString *title = TLSCString(meta[@"title"]);
             NSString *artist = TLSCString(meta[@"artist"]);
+            artist = [self stripAMLyricsTitlePrefixFromArtist:artist title:title] ?: artist;
             NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
             if (songKey.length == 0) {
                 continue;
@@ -554,6 +582,7 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             }
             NSString *title = TLSCString(root[@"title"]);
             NSString *artist = TLSCString(root[@"artist"]);
+            artist = [self stripAMLyricsTitlePrefixFromArtist:artist title:title] ?: artist;
             NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
             if (songKey.length == 0) {
                 continue;
@@ -702,6 +731,35 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
                                          (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
                                          NULL, NULL, YES);
     return written;
+}
+
++ (nullable NSString *)stripAMLyricsTitlePrefixFromArtist:(nullable NSString *)rawArtist
+                                                   title:(nullable NSString *)title {
+    if (![rawArtist isKindOfClass:[NSString class]] || rawArtist.length == 0 ||
+        ![title isKindOfClass:[NSString class]] || title.length == 0) {
+        return nil;
+    }
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *trimmedArtist = [rawArtist stringByTrimmingCharactersInSet:ws];
+    NSString *trimmedTitle = [title stringByTrimmingCharactersInSet:ws];
+    if (trimmedTitle.length == 0) {
+        return nil;
+    }
+    NSString *prefix = [trimmedTitle stringByAppendingString:@" \u2014 "];
+    if (trimmedArtist.length <= prefix.length) {
+        return nil;
+    }
+    NSRange match = [trimmedArtist rangeOfString:prefix
+                                         options:NSCaseInsensitiveSearch | NSAnchoredSearch];
+    if (match.location == NSNotFound) {
+        return nil;
+    }
+    NSString *rest = [[trimmedArtist substringFromIndex:NSMaxRange(match)]
+                      stringByTrimmingCharactersInSet:ws];
+    if (rest.length == 0 || [rest isEqualToString:@"(null)"]) {
+        return nil;
+    }
+    return rest;
 }
 
 + (BOOL)parseAMLyricsArtist:(nullable NSString *)rawArtist
