@@ -397,19 +397,113 @@ static NSSet<NSString *> *TLVersionTags(NSString *value) {
     return tags;
 }
 
-static BOOL TLArtistsStrong(NSString *artist, NSString *candidateArtist) {
+static BOOL TLArtistsPairStrong(NSString *artist, NSString *candidateArtist, BOOL allowSubstring) {
     NSString *wanted = TLNormalize(artist);
     NSString *found = TLNormalize(candidateArtist);
     if (wanted.length == 0 || found.length == 0) {
         return NO;
     }
-    return [wanted isEqualToString:found] ||
-           [found containsString:wanted] ||
-           [wanted containsString:found] ||
-           TLLatinSimilarity(artist, candidateArtist) >= 0.58;
+    if ([wanted isEqualToString:found]) {
+        return YES;
+    }
+    if (allowSubstring && ([found containsString:wanted] || [wanted containsString:found])) {
+        return YES;
+    }
+    return TLLatinSimilarity(artist, candidateArtist) >= 0.58;
+}
+
+static BOOL TLArtistsStrong(NSString *artist, NSString *candidateArtist) {
+    if (TLArtistsPairStrong(artist, candidateArtist, YES)) {
+        return YES;
+    }
+    NSString *cleanArtist = [TLSongCacheManager stripArtistBrackets:artist];
+    NSString *cleanCandidate = [TLSongCacheManager stripArtistBrackets:candidateArtist];
+    if (cleanArtist.length > 0 && cleanCandidate.length > 0 &&
+        TLArtistsPairStrong(cleanArtist, cleanCandidate, YES)) {
+        return YES;
+    }
+    NSArray<NSString *> *wantedParts = [TLSongCacheManager splitArtists:artist];
+    NSArray<NSString *> *candParts = [TLSongCacheManager splitArtists:candidateArtist];
+    if (wantedParts.count <= 1 && candParts.count <= 1) {
+        return NO;
+    }
+    for (NSString *wPart in wantedParts) {
+        NSString *wNorm = TLNormalize(wPart);
+        if (wNorm.length < 2) {
+            continue;
+        }
+        for (NSString *cPart in candParts) {
+            NSString *cNorm = TLNormalize(cPart);
+            if (cNorm.length < 2) {
+                continue;
+            }
+            BOOL allowSub = MIN(wNorm.length, cNorm.length) >= 3;
+            if (TLArtistsPairStrong(wPart, cPart, allowSub)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
 }
 
 // MARK: - Match scoring (adapted from AMPP-Lyrics DirectLyricsRepository)
+
+static int TLArtistRankScore(NSString *artist, NSString *candidateArtist) {
+    NSString *wantedArtist = TLNormalize(artist);
+    NSString *foundArtist = TLNormalize(candidateArtist);
+    if (wantedArtist.length == 0) {
+        return 12;
+    }
+    if (foundArtist.length == 0) {
+        return 0;
+    }
+    if ([wantedArtist isEqualToString:foundArtist]) {
+        return 20;
+    }
+    if (wantedArtist.length >= 2 &&
+        ([foundArtist containsString:wantedArtist] ||
+         [wantedArtist containsString:foundArtist])) {
+        return 17;
+    }
+    NSString *cleanWanted = TLNormalize([TLSongCacheManager stripArtistBrackets:artist]);
+    NSString *cleanFound = TLNormalize([TLSongCacheManager stripArtistBrackets:candidateArtist]);
+    if (cleanWanted.length > 0 && cleanFound.length > 0) {
+        if ([cleanWanted isEqualToString:cleanFound]) {
+            return 20;
+        }
+        if (MIN(cleanWanted.length, cleanFound.length) >= 2 &&
+            ([cleanFound containsString:cleanWanted] ||
+             [cleanWanted containsString:cleanFound])) {
+            return 17;
+        }
+    }
+    NSArray<NSString *> *wantedParts = [TLSongCacheManager splitArtists:artist];
+    NSArray<NSString *> *candParts = [TLSongCacheManager splitArtists:candidateArtist];
+    if (wantedParts.count > 1 || candParts.count > 1) {
+        int best = 0;
+        for (NSString *wPart in wantedParts) {
+            NSString *wNorm = TLNormalize(wPart);
+            if (wNorm.length < 2) {
+                continue;
+            }
+            for (NSString *cPart in candParts) {
+                NSString *cNorm = TLNormalize(cPart);
+                if (cNorm.length < 2) {
+                    continue;
+                }
+                if ([wNorm isEqualToString:cNorm]) {
+                    return 17;
+                }
+                if (MIN(wNorm.length, cNorm.length) >= 3 &&
+                    ([cNorm containsString:wNorm] || [wNorm containsString:cNorm])) {
+                    best = MAX(best, 15);
+                }
+            }
+        }
+        return best;
+    }
+    return 0;
+}
 
 static int TLRankScore(NSString *track, NSString *artist,
                        NSString *candidateTrack, NSString *candidateArtist) {
@@ -420,9 +514,8 @@ static int TLRankScore(NSString *track, NSString *artist,
     if (wantedTrack.length == 0 || foundTrack.length == 0) {
         return 0;
     }
-    if (wantedArtist.length > 0 && foundArtist.length > 0 &&
-        ![foundArtist containsString:wantedArtist] &&
-        ![wantedArtist containsString:foundArtist]) {
+    int artistScore = TLArtistRankScore(artist, candidateArtist);
+    if (wantedArtist.length > 0 && foundArtist.length > 0 && artistScore == 0) {
         return 0;
     }
 
@@ -435,17 +528,6 @@ static int TLRankScore(NSString *track, NSString *artist,
         titleScore = 62;
     } else if (TLCommonPrefixRatio(wantedTrack, foundTrack) >= 0.72) {
         titleScore = 50;
-    }
-
-    int artistScore = 0;
-    if (wantedArtist.length == 0) {
-        artistScore = 12;
-    } else if ([wantedArtist isEqualToString:foundArtist]) {
-        artistScore = 20;
-    } else if (wantedArtist.length >= 2 &&
-               ([foundArtist containsString:wantedArtist] ||
-                [wantedArtist containsString:foundArtist])) {
-        artistScore = 17;
     }
     return titleScore + artistScore;
 }
@@ -557,32 +639,60 @@ static NSArray<NSDictionary *> *TLSearchPlans(NSString *track, NSString *artist)
         [variants addObject:simplified];
     }
 
+    NSString *primaryArtist = [TLSongCacheManager primarySearchArtist:artist];
+    NSArray<NSString *> *splitParts = [TLSongCacheManager splitArtists:artist];
+    NSString *firstSplitArtist = splitParts.firstObject ?: @"";
+    NSMutableArray<NSString *> *artistQueries = [NSMutableArray array];
+    if (primaryArtist.length > 0) {
+        [artistQueries addObject:primaryArtist];
+    }
+    if (firstSplitArtist.length > 0 && ![artistQueries containsObject:firstSplitArtist]) {
+        [artistQueries addObject:firstSplitArtist];
+    }
+
     NSMutableArray<NSDictionary *> *plans = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSString *variant in variants) {
-        NSString *query = artist.length > 0
-            ? [NSString stringWithFormat:@"%@ %@", variant, artist]
-            : variant;
+        if (artistQueries.count == 0) {
+            if (![seen containsObject:variant]) {
+                [seen addObject:variant];
+                [plans addObject:@{@"track": variant,
+                                   @"query": variant,
+                                   @"withArtist": @NO}];
+            }
+            continue;
+        }
+        NSString *mainArtist = artistQueries.firstObject;
+        NSString *query = [NSString stringWithFormat:@"%@ %@", variant, mainArtist];
         if (![seen containsObject:query]) {
             [seen addObject:query];
             [plans addObject:@{@"track": variant,
                                @"query": query,
-                               @"withArtist": @(artist.length > 0)}];
+                               @"withArtist": @YES}];
         }
         // Provider search ranking is not symmetric: "artist title" can find a
         // localized title that "title artist" misses (for example
         // TOGENASHI TOGEARI + Give Me Life -> 命をくれよ).
-        if (artist.length > 0) {
-            NSString *artistFirst = [NSString stringWithFormat:@"%@ %@", artist, variant];
-            if (![seen containsObject:artistFirst]) {
-                [seen addObject:artistFirst];
+        NSString *artistFirst = [NSString stringWithFormat:@"%@ %@", mainArtist, variant];
+        if (![seen containsObject:artistFirst]) {
+            [seen addObject:artistFirst];
+            [plans addObject:@{@"track": variant,
+                               @"query": artistFirst,
+                               @"withArtist": @YES}];
+        }
+        // For multi-artist collaborations (e.g. "A & B"), also try "title A"
+        // before dropping the artist altogether.
+        if (artistQueries.count > 1) {
+            NSString *secondaryQuery = [NSString stringWithFormat:@"%@ %@", variant, artistQueries[1]];
+            if (![seen containsObject:secondaryQuery]) {
+                [seen addObject:secondaryQuery];
                 [plans addObject:@{@"track": variant,
-                                   @"query": artistFirst,
+                                   @"query": secondaryQuery,
                                    @"withArtist": @YES}];
             }
         }
     }
-    if (artist.length > 0) {
+    if (artistQueries.count > 0) {
         for (NSString *variant in variants) {
             if ([seen containsObject:variant]) {
                 continue;
@@ -1076,27 +1186,19 @@ static NSArray<NSDictionary *> *TLQQSearch(NSString *query, NSUInteger limit) {
         NSInteger topCode = NSIntegerMin;
         NSInteger reqCode = NSIntegerMin;
         songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
-        TLMatchTrace(@"qq.desktop.search query=«%@» top=%ld req=%ld count=%lu",
+        TLMatchTrace(@"qq.desktop.search auth query=«%@» top=%ld req=%ld count=%lu",
                      query ?: @"", (long)topCode, (long)reqCode,
                      (unsigned long)songs.count);
-    } else {
-        NSDictionary *headers = @{
-            @"Referer": @"https://y.qq.com/",
-            @"Accept": @"application/json",
-        };
-        NSString *encoded = TLURLEncode(query);
-        NSString *url = [NSString stringWithFormat:
-            @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=%lu&w=%@",
-            (unsigned long)limit, encoded];
-        id root = TLJSON(TLHTTPGet(url, headers));
-        songs = TLDictionary(TLDictionary(TLDictionary(root)[@"data"])[@"song"])[@"list"];
-        if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
-            url = [NSString stringWithFormat:
-                @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=%lu&w=%@",
-                (unsigned long)limit, encoded];
-            root = TLJSON(TLHTTPGet(url, headers));
-            songs = TLDictionary(TLDictionary(TLDictionary(root)[@"data"])[@"song"])[@"list"];
-        }
+    }
+    if (![songs isKindOfClass:[NSArray class]]) {
+        NSMutableURLRequest *request = TLQQSessionDesktopSearchRequest(query, limit, nil, 5.0);
+        id root = request ? TLJSON(TLHTTP(request)) : nil;
+        NSInteger topCode = NSIntegerMin;
+        NSInteger reqCode = NSIntegerMin;
+        songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
+        TLMatchTrace(@"qq.desktop.search anon query=«%@» top=%ld req=%ld count=%lu",
+                     query ?: @"", (long)topCode, (long)reqCode,
+                     (unsigned long)songs.count);
     }
     if (![songs isKindOfClass:[NSArray class]]) {
         return @[];
@@ -1147,78 +1249,8 @@ static NSArray<NSDictionary *> *TLQQSearch(NSString *query, NSUInteger limit) {
     return results;
 }
 
-static NSString *TLQQMusicuTranslation(NSString *songMid) {
-    if (songMid.length == 0) {
-        return nil;
-    }
-    NSDictionary *body = @{
-        @"comm": @{@"ct": @11, @"cv": @"1003006", @"v": @"1003006"},
-        @"req": @{
-            @"module": @"music.musichallSong.PlayLyricInfo",
-            @"method": @"GetPlayLyricInfo",
-            @"param": @{
-                @"songMID": songMid,
-                @"songID": @0,
-                @"qrc": @1,
-                @"trans": @1,
-            },
-        },
-    };
-    NSData *payload = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
-    if (!payload) {
-        return nil;
-    }
-    NSURL *URL = [NSURL URLWithString:@"https://u.y.qq.com/cgi-bin/musicu.fcg"];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
-    request.HTTPMethod = @"POST";
-    request.timeoutInterval = 3.0;
-    request.HTTPBody = payload;
-    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
-    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) "
-                       @"AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
-   forHTTPHeaderField:@"User-Agent"];
-    NSString *cookie = TLQQSessionCookieHeader();
-    if (cookie.length > 0) {
-        [request setValue:cookie forHTTPHeaderField:@"Cookie"];
-    }
-
-    id root = TLJSON(TLHTTP(request));
-    if (![root isKindOfClass:[NSDictionary class]]) {
-        TLMatchTrace(@"qq.musicu mid=%@ request-failed", songMid);
-        return nil;
-    }
-    id data = root[@"req"];
-    data = [data isKindOfClass:[NSDictionary class]] ? data[@"data"] : nil;
-    if (![data isKindOfClass:[NSDictionary class]]) {
-        TLMatchTrace(@"qq.musicu mid=%@ no-data", songMid);
-        return nil;
-    }
-    NSString *hex = TLString(data[@"lyric"]);
-    NSString *trans = TLString(data[@"trans"]);
-    TLMatchTrace(@"qq.musicu mid=%@ qrc=%d lyricHexLen=%lu transLen=%lu",
-                 songMid, [data[@"qrc"] intValue],
-                 (unsigned long)hex.length, (unsigned long)trans.length);
-    if (hex.length > 0) {
-        uint8_t *decrypted = NULL;
-        size_t decryptedLength = 0;
-        if (TLQRCDecryptHex(hex.UTF8String, &decrypted, &decryptedLength)) {
-            TLMatchTrace(@"qq.musicu mid=%@ decrypted=%zu", songMid, decryptedLength);
-            free(decrypted);
-        } else {
-            TLMatchTrace(@"qq.musicu mid=%@ decrypt-failed", songMid);
-        }
-    }
-    if (trans.length == 0) {
-        return nil;
-    }
-    NSString *decoded = TLMaybeBase64Decode(trans);
-    TLMatchTrace(@"qq.musicu mid=%@ transDecoded=%lu",
-                 songMid, (unsigned long)decoded.length);
-    return decoded.length > 0 ? decoded : nil;
-}
-
-static NSArray<TLTLyricLine *> *TLQQMusicuLyricsFallback(NSString *songMid) {
+static NSArray<TLTLyricLine *> *TLQQMusicuLyricsRequest(NSString *songMid,
+                                                        NSString *cookieHeader) {
     if (songMid.length == 0) {
         return nil;
     }
@@ -1242,70 +1274,47 @@ static NSArray<TLTLyricLine *> *TLQQMusicuLyricsFallback(NSString *songMid) {
     NSURL *URL = [NSURL URLWithString:@"https://u.y.qq.com/cgi-bin/musicu.fcg"];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
     request.HTTPMethod = @"POST";
-    request.timeoutInterval = 3.5;
+    request.timeoutInterval = 5.0;
     request.HTTPBody = payload;
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
     [request setValue:@"QQMusic/2111" forHTTPHeaderField:@"User-Agent"];
-    NSString *cookie = TLQQSessionCookieHeader();
-    if (cookie.length > 0) {
-        [request setValue:cookie forHTTPHeaderField:@"Cookie"];
+    if (cookieHeader.length > 0) {
+        [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
     }
     id root = TLJSON(TLHTTP(request));
     id data = [root isKindOfClass:[NSDictionary class]] ? root[@"req"] : nil;
     data = [data isKindOfClass:[NSDictionary class]] ? data[@"data"] : nil;
     if (![data isKindOfClass:[NSDictionary class]]) {
-        TLMatchTrace(@"qq.musicu.lrc mid=%@ no-data", songMid);
+        TLMatchTrace(@"qq.musicu.lrc mode=%@ mid=%@ no-data",
+                     cookieHeader.length > 0 ? @"auth" : @"anon", songMid);
         return nil;
     }
     NSString *lyrics = TLHTMLUnescape(TLMaybeBase64Decode(TLString(data[@"lyric"])));
     NSString *translated = TLHTMLUnescape(TLMaybeBase64Decode(TLString(data[@"trans"])));
     NSArray<TLTLyricLine *> *original = TLParseLRC(lyrics);
     if (!TLHasUsableLines(original)) {
-        TLMatchTrace(@"qq.musicu.lrc mid=%@ no-usable-original", songMid);
+        TLMatchTrace(@"qq.musicu.lrc mode=%@ mid=%@ no-usable-original",
+                     cookieHeader.length > 0 ? @"auth" : @"anon", songMid);
         return nil;
     }
     NSArray<TLTLyricLine *> *translation = TLParseLRC(translated);
     NSArray<TLTLyricLine *> *merged = TLMergeTranslation(original, translation);
-    TLMatchTrace(@"qq.musicu.lrc mid=%@ lines=%lu hasTranslation=%d",
-                 songMid, (unsigned long)merged.count, TLHasAnyTranslation(merged));
+    TLMatchTrace(@"qq.musicu.lrc mode=%@ mid=%@ lines=%lu hasTranslation=%d",
+                 cookieHeader.length > 0 ? @"auth" : @"anon", songMid,
+                 (unsigned long)merged.count, TLHasAnyTranslation(merged));
     return merged;
 }
 
 static NSArray<TLTLyricLine *> *TLQQLyrics(NSString *songMid) {
-    NSString *url = [NSString stringWithFormat:
-        @"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg"
-         "?songmid=%@&format=json&nobase64=1&trans=1",
-        TLURLEncode(songMid)];
-    id root = TLJSON(TLHTTPGet(url, @{@"Referer": @"https://y.qq.com/"}));
-    if (![root isKindOfClass:[NSDictionary class]]) {
-        TLMatchTrace(@"qq.old mid=%@ request-failed", songMid);
-        return TLQQMusicuLyricsFallback(songMid);
+    NSString *cookie = TLQQSessionCookieHeader();
+    if (cookie.length > 0) {
+        NSArray<TLTLyricLine *> *authLines = TLQQMusicuLyricsRequest(songMid, cookie);
+        if (authLines) {
+            return authLines;
+        }
     }
-    NSDictionary *dictionary = root;
-    NSString *lyrics = TLHTMLUnescape(TLString(dictionary[@"lyric"]));
-    NSString *translated = TLHTMLUnescape(TLString(dictionary[@"trans"]));
-    TLMatchTrace(@"qq.old mid=%@ lyricLen=%lu transLen=%lu",
-                 songMid, (unsigned long)lyrics.length,
-                 (unsigned long)translated.length);
-    lyrics = TLMaybeBase64Decode(lyrics);
-    translated = TLMaybeBase64Decode(translated);
-    if (translated.length == 0) {
-        // The old fcg endpoint omits translations for many songs even when
-        // the musicu QRC endpoint has them.
-        translated = TLQQMusicuTranslation(songMid) ?: @"";
-    }
-    NSArray<TLTLyricLine *> *original = TLParseLRC(lyrics);
-    if (!TLHasUsableLines(original)) {
-        TLMatchTrace(@"qq.old mid=%@ no-usable-original", songMid);
-        return nil;
-    }
-    NSArray<TLTLyricLine *> *translation = TLParseLRC(translated);
-    NSArray<TLTLyricLine *> *merged = TLMergeTranslation(original, translation);
-    TLMatchTrace(@"qq.old mid=%@ lines=%lu hasTranslation=%d",
-                 songMid, (unsigned long)merged.count,
-                 TLHasAnyTranslation(merged));
-    return merged;
+    return TLQQMusicuLyricsRequest(songMid, nil);
 }
 
 static NSArray<TLTLyricLine *> *TLFetchWithProvider(NSString *artist, NSString *title,
@@ -1439,8 +1448,9 @@ static NSArray<TLTLyricLine *> *TLFetchWithProvider(NSString *artist, NSString *
             break;
         }
         titlePass++;
-        NSString *query = artist.length > 0
-            ? [NSString stringWithFormat:@"%@ %@", canonicalTitle, artist]
+        NSString *altArtist = [TLSongCacheManager primarySearchArtist:artist];
+        NSString *query = altArtist.length > 0
+            ? [NSString stringWithFormat:@"%@ %@", canonicalTitle, altArtist]
             : canonicalTitle;
         NSArray<NSDictionary *> *alternates = useNetEase
             ? TLNetEaseSearch(query, 12)
@@ -1660,8 +1670,6 @@ static NSArray<TLTLyricLine *> *TLFetchTranslations(NSString *artist, NSString *
     NSString *originalArtist = artist, *originalTitle = title;
     NSString *source = TLEffectiveTranslationSource(originalArtist, originalTitle);
     NSArray<NSString *> *providers = TLResolvedTranslationProviders(originalArtist, originalTitle);
-    BOOL allowNetEase = [providers containsObject:@"netease"];
-    BOOL allowQQ = [providers containsObject:@"qq"];
 
     NSDictionary *catalogIdentity = nil;
     BOOL hasCatalogDuration = NO;
@@ -1706,43 +1714,38 @@ static NSArray<TLTLyricLine *> *TLFetchTranslations(NSString *artist, NSString *
         }
     }
 
-    if (allowNetEase) {
+    // Respect configured provider priority when using album-resolved tracks.
+    for (NSString *albumProvider in providers) {
         NSDictionary *albumTrack =
             [TLAlbumResolver completedTrackForArtist:artist
                                                title:title
                                             duration:duration
-                                            provider:@"netease"];
-        if (albumTrack) {
-            NSArray<TLTLyricLine *> *lines =
-                TLNetEaseLyrics(TLLongLong(albumTrack[@"id"]));
-            if (TLHasUsableLines(lines) && TLHasAnyTranslation(lines)) {
-                TLMatchTrace(@"album.hit provider=netease id=%@ lines=%lu",
-                             albumTrack[@"id"], (unsigned long)lines.count);
-                return lines;
-            }
-            TLMatchTrace(@"album.miss provider=netease id=%@ usable=%d translated=%d",
-                         albumTrack[@"id"], TLHasUsableLines(lines),
-                         TLHasAnyTranslation(lines));
+                                            provider:albumProvider];
+        if (!albumTrack) {
+            continue;
         }
-    }
-    if (allowQQ) {
-        NSDictionary *albumTrack =
-            [TLAlbumResolver completedTrackForArtist:artist
-                                               title:title
-                                            duration:duration
-                                            provider:@"qq"];
-        if (albumTrack) {
-            NSArray<TLTLyricLine *> *lines =
-                TLQQLyrics(TLString(albumTrack[@"id"]));
-            if (TLHasUsableLines(lines) && TLHasAnyTranslation(lines)) {
-                TLMatchTrace(@"album.hit provider=qq id=%@ lines=%lu",
-                             albumTrack[@"id"], (unsigned long)lines.count);
-                return lines;
-            }
-            TLMatchTrace(@"album.miss provider=qq id=%@ usable=%d translated=%d",
-                         albumTrack[@"id"], TLHasUsableLines(lines),
-                         TLHasAnyTranslation(lines));
+        BOOL isNetEase = [albumProvider isEqualToString:@"netease"];
+        NSArray<TLTLyricLine *> *lines = isNetEase
+            ? TLNetEaseLyrics(TLLongLong(albumTrack[@"id"]))
+            : TLQQLyrics(TLString(albumTrack[@"id"]));
+        if (TLHasUsableLines(lines) && TLHasAnyTranslation(lines)) {
+            NSThread.currentThread.threadDictionary[@"TLTranslationMatchReceipt"] = @{
+                @"state": @"matched",
+                @"provider": albumProvider,
+                @"id": albumTrack[@"id"] ?: @"",
+                @"title": albumTrack[@"title"] ?: @"",
+                @"artist": albumTrack[@"artist"] ?: @"",
+                @"album": albumTrack[@"album"] ?: @"",
+                @"duration": albumTrack[@"duration"] ?: @(duration),
+                @"score": @100,
+            };
+            TLMatchTrace(@"album.hit provider=%@ id=%@ lines=%lu",
+                         albumProvider, albumTrack[@"id"], (unsigned long)lines.count);
+            return lines;
         }
+        TLMatchTrace(@"album.miss provider=%@ id=%@ usable=%d translated=%d",
+                     albumProvider, albumTrack[@"id"], TLHasUsableLines(lines),
+                     TLHasAnyTranslation(lines));
     }
     @synchronized (TLStateLock) {
         NSArray *reference = TLReferenceLyrics[TLReferenceKey(originalArtist, originalTitle)];

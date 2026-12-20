@@ -3,7 +3,7 @@
 #import <roothide.h>
 
 NSString * const TLPrefDomain = @"com.goddancing.translyricpref";
-NSString * const TLModuleVersion = @"1.0.4";
+NSString * const TLModuleVersion = @"1.0.5";
 
 NSString *TLModuleBuildTimestamp(void) {
     return [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__];

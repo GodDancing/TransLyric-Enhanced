@@ -251,13 +251,13 @@ static NSArray<NSDictionary *> *TLARQQAlbumSearch(NSString *query, NSDate *deadl
             ? TLQQSessionDesktopSearchRequest(query, 10, cookie, remaining) : nil;
         id root = request ? TLARJSON(TLARHTTP(request, deadline)) : nil;
         songs = TLQQSessionDesktopSearchSongsFromJSON(root, NULL, NULL);
-    } else {
-        NSString *url = [NSString stringWithFormat:
-            @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=10&w=%@",
-            TLARURLEncode(query)];
-        NSDictionary *root = TLARJSON(TLARGET(url, @"https://y.qq.com/", deadline));
-        NSDictionary *data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
-        songs = [data isKindOfClass:[NSDictionary class]] ? data[@"song"][@"list"] : nil;
+    }
+    if (![songs isKindOfClass:[NSArray class]]) {
+        NSTimeInterval remaining = [deadline timeIntervalSinceNow];
+        NSMutableURLRequest *request = remaining > 0.2
+            ? TLQQSessionDesktopSearchRequest(query, 10, nil, remaining) : nil;
+        id root = request ? TLARJSON(TLARHTTP(request, deadline)) : nil;
+        songs = TLQQSessionDesktopSearchSongsFromJSON(root, NULL, NULL);
     }
     NSMutableArray *result = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];

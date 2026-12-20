@@ -121,9 +121,9 @@ BOOL TLQQSessionSaveCredentials(BOOL useLoggedInAPI,
 
 NSMutableURLRequest * _Nullable TLQQSessionDesktopSearchRequest(NSString *query,
                                                                 NSUInteger limit,
-                                                                NSString *cookieHeader,
+                                                                NSString * _Nullable cookieHeader,
                                                                 NSTimeInterval timeout) {
-    if (query.length == 0 || cookieHeader.length == 0) {
+    if (query.length == 0) {
         return nil;
     }
     NSUInteger count = limit > 0 ? limit : 10;
@@ -153,7 +153,9 @@ NSMutableURLRequest * _Nullable TLQQSessionDesktopSearchRequest(NSString *query,
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
     [request setValue:@"QQMusic/2111" forHTTPHeaderField:@"User-Agent"];
-    [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
+    if (cookieHeader.length > 0) {
+        [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
+    }
     return request;
 }
 

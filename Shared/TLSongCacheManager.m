@@ -8,6 +8,8 @@
 @end
 
 static NSString * const kTLBuilderCacheVersion = @"16-source-order-retry";
+static NSString * const kTLSCTranslationCacheVersion = @"v5-artist-title-guard";
+static const NSTimeInterval kTLSCNegativeCacheTTL = 7.0 * 24.0 * 3600.0;
 
 static NSString *TLSCOverridesPath(void) {
     return [[TLPreferencesPath() stringByDeletingLastPathComponent]
@@ -121,6 +123,15 @@ static NSString *TLSCValidOverride(id value) {
     return [@[@"netease", @"qq", @"apple"] containsObject:trimmed] ? trimmed : nil;
 }
 
+static NSString *TLSCValidTTMLOverride(id value) {
+    if (![value isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [@[@"netease", @"qq", @"apple", @"off"] containsObject:trimmed] ? trimmed : nil;
+}
+
 static NSDictionary<NSString *, NSDictionary *> *TLSCReadOverridesDictionary(void) {
     NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:TLSCOverridesPath()];
     return [raw isKindOfClass:[NSDictionary class]] ? raw : @{};
@@ -177,6 +188,7 @@ static TLSongCacheEntry *TLSCGetOrCreateEntry(NSMutableDictionary<NSString *, TL
         entry.artist = artist ?: @"";
         entry.album = @"";
         entry.cachedProvider = @"";
+        entry.cachedTTMLProvider = @"";
         entry.filePaths = @[];
         entries[songKey] = entry;
     } else {
@@ -247,12 +259,15 @@ static void TLSCMergeBuilderFilesForEntry(TLSongCacheEntry *entry,
                 }
                 TLSCAttachFileToEntry(entry, metaPath, TLSCFileSize(fm, metaPath), seenPaths);
                 if ([meta isKindOfClass:[NSDictionary class]]) {
+                    NSString *metaProvider = TLSCString(meta[@"provider"]);
                     if ([meta[@"officialTranslation"] boolValue]) {
                         entry.hasOfficialTranslation = YES;
+                        if (entry.cachedProvider.length == 0) {
+                            entry.cachedProvider = metaProvider.length > 0 ? metaProvider : @"apple";
+                        }
                     }
-                    if (entry.cachedProvider.length == 0 &&
-                        [meta[@"provider"] isKindOfClass:[NSString class]]) {
-                        entry.cachedProvider = meta[@"provider"];
+                    if (!isNoTTML && metaProvider.length > 0 && entry.cachedTTMLProvider.length == 0) {
+                        entry.cachedTTMLProvider = metaProvider;
                     }
                 }
             }
@@ -412,7 +427,395 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
     return removedCount;
 }
 
+/// Removes only translation cache JSONs, match receipts, and no-translation
+/// negative markers for one track. Never touches ttml/ or song-overrides.plist.
+static NSUInteger TLSCRemoveTranslationOnlyFilesForTrack(NSString *artist,
+                                                         NSString *title) {
+    NSString *targetKey = [TLSongCacheManager songIdentityKeyForArtist:artist title:title];
+    NSString *cacheDir = TLTranslationCacheDirectory();
+    if (cacheDir.length == 0 || targetKey.length == 0) {
+        return 0;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableSet<NSString *> *toRemove = [NSMutableSet set];
+
+    for (NSString *name in [fm contentsOfDirectoryAtPath:cacheDir error:NULL]) {
+        if (![name hasSuffix:@".json"]) {
+            continue;
+        }
+        NSString *path = [cacheDir stringByAppendingPathComponent:name];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length == 0) {
+            continue;
+        }
+        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![root isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *rawTitle = TLSCString(root[@"title"]);
+        NSString *rawArtist = TLSCString(root[@"artist"]);
+        NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+        NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist title:rawTitle];
+        if ([fileKey isEqualToString:targetKey]) {
+            [toRemove addObject:path];
+        }
+    }
+
+    NSString *matchesDir = [cacheDir stringByAppendingPathComponent:@"matches"];
+    NSString *matchDirect = [matchesDir stringByAppendingPathComponent:
+                             [TLSCSHA1(targetKey) stringByAppendingPathExtension:@"json"]];
+    if ([fm fileExistsAtPath:matchDirect]) {
+        [toRemove addObject:matchDirect];
+    }
+    for (NSString *name in [fm contentsOfDirectoryAtPath:matchesDir error:NULL]) {
+        if (![name hasSuffix:@".json"]) {
+            continue;
+        }
+        NSString *path = [matchesDir stringByAppendingPathComponent:name];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length == 0) {
+            continue;
+        }
+        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![root isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *rawTitle = TLSCString(root[@"title"]);
+        NSString *rawArtist = TLSCString(root[@"artist"]);
+        NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+        NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist title:rawTitle];
+        if ([fileKey isEqualToString:targetKey]) {
+            [toRemove addObject:path];
+        }
+    }
+
+    NSString *negDir = [cacheDir stringByAppendingPathComponent:@"no-translation"];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:negDir error:NULL]) {
+        if (![name hasSuffix:@".plist"]) {
+            continue;
+        }
+        NSString *negPath = [negDir stringByAppendingPathComponent:name];
+        NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:negPath];
+        if (![marker isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *rawTitle = TLSCString(marker[@"title"]);
+        NSString *rawArtist = TLSCString(marker[@"artist"]);
+        NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+        NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist title:rawTitle];
+        if ([fileKey isEqualToString:targetKey]) {
+            [toRemove addObject:negPath];
+        }
+    }
+
+    NSUInteger removedCount = 0;
+    for (NSString *path in toRemove) {
+        if ([fm fileExistsAtPath:path] && [fm removeItemAtPath:path error:NULL]) {
+            removedCount++;
+        }
+    }
+    return removedCount;
+}
+
+/// Removes only cached TTML files and noWordTimedTTML metadata for one track.
+/// Never touches translation .json caches or no-translation markers.
+static NSUInteger TLSCRemoveTTMLOnlyFilesForTrack(NSString *artist, NSString *title) {
+    NSString *targetKey = [TLSongCacheManager songIdentityKeyForArtist:artist title:title];
+    NSString *cacheDir = TLTranslationCacheDirectory();
+    if (cacheDir.length == 0 || targetKey.length == 0) {
+        return 0;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableSet<NSString *> *toRemove = [NSMutableSet set];
+    NSString *ttmlDir = [cacheDir stringByAppendingPathComponent:@"ttml"];
+    NSMutableSet<NSString *> *albums = [NSMutableSet setWithObject:@""];
+
+    for (NSString *name in [fm contentsOfDirectoryAtPath:ttmlDir error:NULL]) {
+        if (![name hasSuffix:@".ttml.meta.plist"]) {
+            continue;
+        }
+        NSString *metaPath = [ttmlDir stringByAppendingPathComponent:name];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        if (![meta isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *rawTitle = TLSCString(meta[@"title"]);
+        NSString *rawArtist = TLSCString(meta[@"artist"]);
+        NSString *cleanArtist = [TLSongCacheManager stripAMLyricsTitlePrefixFromArtist:rawArtist title:rawTitle] ?: rawArtist;
+        NSString *fileKey = [TLSongCacheManager songIdentityKeyForArtist:cleanArtist title:rawTitle];
+        if ([fileKey isEqualToString:targetKey]) {
+            [toRemove addObject:metaPath];
+            NSString *ttmlPath = [metaPath substringToIndex:metaPath.length - [@".meta.plist" length]];
+            if ([fm fileExistsAtPath:ttmlPath]) {
+                [toRemove addObject:ttmlPath];
+            }
+            NSString *album = TLSCString(meta[@"album"]);
+            if (album.length > 0) {
+                [albums addObject:album];
+            }
+        }
+    }
+
+    for (NSString *album in albums) {
+        for (NSString *candidateKey in TLSCCandidateTTMLKeys(artist ?: @"", title ?: @"", album)) {
+            NSString *sha = TLSCSHA1(candidateKey);
+            NSString *ttmlPath = [ttmlDir stringByAppendingPathComponent:
+                                  [sha stringByAppendingPathExtension:@"ttml"]];
+            NSString *metaPath = [ttmlPath stringByAppendingString:@".meta.plist"];
+            if ([fm fileExistsAtPath:ttmlPath]) {
+                [toRemove addObject:ttmlPath];
+            }
+            if ([fm fileExistsAtPath:metaPath]) {
+                [toRemove addObject:metaPath];
+            }
+        }
+    }
+
+    NSUInteger removedCount = 0;
+    for (NSString *path in toRemove) {
+        if ([fm fileExistsAtPath:path] && [fm removeItemAtPath:path error:NULL]) {
+            removedCount++;
+        }
+    }
+    return removedCount;
+}
+
 @implementation TLSongCacheManager
+
++ (NSString *)stripArtistBrackets:(nullable NSString *)artist {
+    if (![artist isKindOfClass:[NSString class]] || artist.length == 0) {
+        return @"";
+    }
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *trimmed = [artist stringByTrimmingCharactersInSet:ws];
+    if (trimmed.length == 0) {
+        return @"";
+    }
+    NSMutableString *out = [NSMutableString stringWithCapacity:trimmed.length];
+    NSInteger stripDepth = 0;
+    BOOL seenNonSpace = NO;
+    for (NSUInteger i = 0; i < trimmed.length; i++) {
+        unichar c = [trimmed characterAtIndex:i];
+        BOOL isOpen = (c == '(' || c == '[' || c == 0xFF08 || c == 0x3010);
+        BOOL isClose = (c == ')' || c == ']' || c == 0xFF09 || c == 0x3011);
+        if (stripDepth > 0) {
+            if (isOpen) {
+                stripDepth++;
+            } else if (isClose) {
+                stripDepth--;
+                if (stripDepth == 0) {
+                    [out appendString:@" "];
+                }
+            }
+            continue;
+        }
+        // Only strip bracketed member/CV credits that appear after non-empty
+        // artist text; preserve leading-bracket names like "[Alexandros]" or
+        // "(G)I-DLE".
+        if (isOpen && seenNonSpace) {
+            stripDepth = 1;
+            continue;
+        }
+        [out appendFormat:@"%C", c];
+        if (![ws characterIsMember:c]) {
+            seenNonSpace = YES;
+        }
+    }
+    static NSRegularExpression *wsCollapse;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        wsCollapse = [NSRegularExpression regularExpressionWithPattern:@"\\s+" options:0 error:NULL];
+    });
+    NSString *collapsed = wsCollapse
+        ? [wsCollapse stringByReplacingMatchesInString:out
+                                               options:0
+                                                 range:NSMakeRange(0, out.length)
+                                          withTemplate:@" "]
+        : out;
+    collapsed = [collapsed stringByTrimmingCharactersInSet:ws];
+    return collapsed.length > 0 ? collapsed : trimmed;
+}
+
++ (NSArray<NSString *> *)splitArtists:(nullable NSString *)artist {
+    if (![artist isKindOfClass:[NSString class]] || artist.length == 0) {
+        return @[];
+    }
+    NSString *cleaned = [self stripArtistBrackets:artist];
+    if (cleaned.length == 0) {
+        return @[];
+    }
+    static NSRegularExpression *splitRegex;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        splitRegex = [NSRegularExpression regularExpressionWithPattern:
+            @"\\s*(?:/|／|&|＆|、|,|，|\\bfeat\\.?|\\bft\\.?|\\bfeaturing\\b|×|\\sx\\s)\\s*"
+                                                               options:NSRegularExpressionCaseInsensitive
+                                                                 error:NULL];
+    });
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (splitRegex) {
+        NSUInteger cursor = 0;
+        NSArray<NSTextCheckingResult *> *matches =
+            [splitRegex matchesInString:cleaned options:0 range:NSMakeRange(0, cleaned.length)];
+        for (NSTextCheckingResult *match in matches) {
+            if (match.range.location > cursor) {
+                NSString *segment = [[cleaned substringWithRange:NSMakeRange(cursor, match.range.location - cursor)]
+                                     stringByTrimmingCharactersInSet:ws];
+                if (segment.length > 0 && ![parts containsObject:segment]) {
+                    [parts addObject:segment];
+                }
+            }
+            cursor = NSMaxRange(match.range);
+        }
+        if (cursor < cleaned.length) {
+            NSString *tail = [[cleaned substringFromIndex:cursor] stringByTrimmingCharactersInSet:ws];
+            if (tail.length > 0 && ![parts containsObject:tail]) {
+                [parts addObject:tail];
+            }
+        }
+    }
+    if (parts.count == 0) {
+        [parts addObject:cleaned];
+    }
+    return parts;
+}
+
++ (NSString *)primarySearchArtist:(nullable NSString *)artist {
+    NSString *cleaned = [self stripArtistBrackets:artist];
+    if (cleaned.length == 0) {
+        return @"";
+    }
+    NSArray<NSString *> *parts = [self splitArtists:cleaned];
+    if (parts.count >= 4 || (parts.count >= 2 && cleaned.length > 24)) {
+        return parts.firstObject ?: cleaned;
+    }
+    return cleaned;
+}
+
++ (BOOL)saveManualTranslationLines:(NSArray<NSDictionary *> *)lines
+                         forArtist:(nullable NSString *)artist
+                             title:(nullable NSString *)title
+                          duration:(double)duration
+                          provider:(NSString *)provider
+                     candidateInfo:(nullable NSDictionary *)candidateInfo {
+    NSString *validProvider = ([provider isEqualToString:@"netease"] || [provider isEqualToString:@"qq"])
+        ? provider : nil;
+    if (validProvider.length == 0 || lines.count < 2) {
+        return NO;
+    }
+    NSString *titleKey = TLSCTitleKey(title ?: @"");
+    NSString *artistKey = TLSCNormalize(artist ?: @"");
+    NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
+    NSString *cacheDir = TLTranslationCacheDirectory();
+    if (titleKey.length == 0 || songKey.length == 0 || cacheDir.length == 0) {
+        return NO;
+    }
+
+    NSMutableArray<NSDictionary *> *encodedLines = [NSMutableArray arrayWithCapacity:lines.count];
+    BOOL hasAnyTranslation = NO;
+    for (NSDictionary *line in lines) {
+        if (![line isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        double t = [line[@"t"] respondsToSelector:@selector(doubleValue)] ? [line[@"t"] doubleValue] : 0.0;
+        NSString *o = TLSCString(line[@"o"]);
+        NSString *tr = TLSCString(line[@"tr"]);
+        if (o.length == 0) {
+            continue;
+        }
+        if (tr.length > 0) {
+            hasAnyTranslation = YES;
+        }
+        [encodedLines addObject:@{
+            @"t": @(t),
+            @"o": o,
+            @"tr": tr,
+        }];
+    }
+    if (encodedLines.count < 2 || !hasAnyTranslation) {
+        return NO;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    // Clear only old translation / match / no-translation files; never touch ttml/
+    // or song-overrides.plist so word-timed TTML pipeline remains completely isolated.
+    TLSCRemoveTranslationOnlyFilesForTrack(artist ?: @"", title ?: @"");
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSDictionary *root = @{
+        @"version": @1,
+        @"artist": artist ?: @"",
+        @"title": title ?: @"",
+        @"duration": @(duration),
+        @"provider": validProvider,
+        @"manual": @YES,
+        @"fetchedAt": @(now),
+        @"lines": encodedLines,
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+    if (!jsonData) {
+        return NO;
+    }
+
+    long long bucket = duration > 0 ? (long long)floor(duration / 5.0) : 0;
+    NSMutableSet<NSString *> *keys = [NSMutableSet set];
+    for (NSString *sourceSlot in @[@"netease", @"qq"]) {
+        [keys addObject:[NSString stringWithFormat:@"%@|%@|%lld|%@|%@",
+                         artistKey, titleKey, bucket, sourceSlot, kTLSCTranslationCacheVersion]];
+        [keys addObject:[NSString stringWithFormat:@"%@|%@|durationless|%@|%@",
+                         artistKey, titleKey, sourceSlot, kTLSCTranslationCacheVersion]];
+    }
+
+    BOOL wroteAny = NO;
+    for (NSString *cacheKey in keys) {
+        NSString *path = [cacheDir stringByAppendingPathComponent:
+                          [TLSCSHA1(cacheKey) stringByAppendingPathExtension:@"json"]];
+        if ([jsonData writeToFile:path options:NSDataWritingAtomic error:NULL]) {
+            [fm setAttributes:@{NSFilePosixPermissions: @0644} ofItemAtPath:path error:NULL];
+            wroteAny = YES;
+        }
+    }
+    if (!wroteAny) {
+        return NO;
+    }
+
+    // Write match diagnostics receipt so diagnostics and cache list reflect the chosen candidate.
+    NSString *matchesDir = [cacheDir stringByAppendingPathComponent:@"matches"];
+    [fm createDirectoryAtPath:matchesDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSDictionary *matchDict = @{
+        @"state": @"matched",
+        @"provider": validProvider,
+        @"id": candidateInfo[@"id"] ?: @"",
+        @"title": TLSCString(candidateInfo[@"title"]),
+        @"artist": TLSCString(candidateInfo[@"artist"]),
+        @"album": TLSCString(candidateInfo[@"album"]),
+        @"duration": candidateInfo[@"duration"] ?: @(duration),
+        @"score": candidateInfo[@"score"] ?: @100,
+        @"manual": @YES,
+    };
+    NSDictionary *receiptRecord = @{
+        @"artist": artist ?: @"",
+        @"title": title ?: @"",
+        @"match": matchDict,
+        @"savedAt": @(now),
+    };
+    NSData *receiptData = [NSJSONSerialization dataWithJSONObject:receiptRecord options:0 error:NULL];
+    if (receiptData) {
+        NSString *receiptPath = [matchesDir stringByAppendingPathComponent:
+                                 [TLSCSHA1(songKey) stringByAppendingPathExtension:@"json"]];
+        if ([receiptData writeToFile:receiptPath options:NSDataWritingAtomic error:NULL]) {
+            [fm setAttributes:@{NSFilePosixPermissions: @0644} ofItemAtPath:receiptPath error:NULL];
+        }
+    }
+
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
+                                         NULL, NULL, YES);
+    return YES;
+}
 
 + (nullable NSString *)songIdentityKeyForArtist:(nullable NSString *)artist
                                           title:(nullable NSString *)title {
@@ -434,6 +837,23 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
     }
     if ([valid isEqualToString:@"apple"]) {
         return @"Apple Music 官方译文";
+    }
+    return @"跟随全局设置";
+}
+
++ (NSString *)displayNameForTTMLSource:(nullable NSString *)source {
+    NSString *valid = TLSCValidTTMLOverride(source);
+    if ([valid isEqualToString:@"netease"]) {
+        return @"网易云音乐";
+    }
+    if ([valid isEqualToString:@"qq"]) {
+        return @"QQ 音乐";
+    }
+    if ([valid isEqualToString:@"apple"]) {
+        return @"Apple Music 官方 TTML";
+    }
+    if ([valid isEqualToString:@"off"]) {
+        return @"关闭";
     }
     return @"跟随全局设置";
 }
@@ -552,13 +972,15 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             if (fetchedAt > entry.fetchedAt) {
                 entry.fetchedAt = fetchedAt;
             }
+            NSString *provider = TLSCString(meta[@"provider"]);
             if ([meta[@"officialTranslation"] boolValue]) {
                 entry.hasOfficialTranslation = YES;
+                if (entry.cachedProvider.length == 0) {
+                    entry.cachedProvider = provider.length > 0 ? provider : @"apple";
+                }
             }
-            NSString *provider = TLSCString(meta[@"provider"]);
-            if (provider.length > 0 &&
-                ([meta[@"officialTranslation"] boolValue] || entry.cachedProvider.length == 0)) {
-                entry.cachedProvider = provider;
+            if ((!isNoTTML || hasTTMLFile) && provider.length > 0 && entry.cachedTTMLProvider.length == 0) {
+                entry.cachedTTMLProvider = provider;
             }
             TLSCAttachFileToEntry(entry, metaPath, TLSCFileSize(fm, metaPath), seenSetFor(songKey));
             if (hasTTMLFile) {
@@ -610,9 +1032,51 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             TLSCAttachFileToEntry(entry, path, TLSCFileSize(fm, path), seenSetFor(songKey));
         }
 
+        NSString *negDir = [cacheDir stringByAppendingPathComponent:@"no-translation"];
+        NSTimeInterval nowEpoch = [[NSDate date] timeIntervalSince1970];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:negDir error:NULL]) {
+            if (![name hasSuffix:@".plist"]) {
+                continue;
+            }
+            NSString *negPath = [negDir stringByAppendingPathComponent:name];
+            NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:negPath];
+            if (![marker isKindOfClass:[NSDictionary class]] ||
+                ![marker[@"noTranslation"] boolValue]) {
+                continue;
+            }
+            NSTimeInterval createdAt = [marker[@"createdAt"] respondsToSelector:@selector(doubleValue)]
+                ? [marker[@"createdAt"] doubleValue] : 0;
+            if (createdAt > 0 && nowEpoch - createdAt > kTLSCNegativeCacheTTL) {
+                continue;
+            }
+            NSString *title = TLSCString(marker[@"title"]);
+            NSString *artist = TLSCString(marker[@"artist"]);
+            artist = [self stripAMLyricsTitlePrefixFromArtist:artist title:title] ?: artist;
+            NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
+            if (songKey.length == 0) {
+                continue;
+            }
+            TLSongCacheEntry *entry = TLSCGetOrCreateEntry(entries, songKey, artist, title);
+            double duration = [marker[@"duration"] respondsToSelector:@selector(doubleValue)]
+                ? [marker[@"duration"] doubleValue] : 0;
+            if (duration > entry.duration) {
+                entry.duration = duration;
+            }
+            if (createdAt > entry.fetchedAt) {
+                entry.fetchedAt = createdAt;
+            }
+            if (entry.translatedLineCount == 0 && !entry.hasOfficialTranslation) {
+                entry.hasNoTranslationMarker = YES;
+            }
+            TLSCAttachFileToEntry(entry, negPath, TLSCFileSize(fm, negPath), seenSetFor(songKey));
+        }
+
         for (NSString *songKey in [entries allKeys]) {
             TLSongCacheEntry *entry = entries[songKey];
             TLSCMergeBuilderFilesForEntry(entry, ttmlDir, fm, seenSetFor(songKey));
+            if (entry.translatedLineCount > 0 || entry.hasOfficialTranslation) {
+                entry.hasNoTranslationMarker = NO;
+            }
         }
     }
 
@@ -622,7 +1086,8 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             continue;
         }
         NSString *validSource = TLSCValidOverride(record[@"source"]);
-        if (validSource.length == 0) {
+        NSString *validTTMLSource = TLSCValidTTMLOverride(record[@"ttmlSource"]);
+        if (validSource.length == 0 && validTTMLSource.length == 0) {
             continue;
         }
         NSString *title = TLSCString(record[@"title"]);
@@ -641,6 +1106,7 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
             entry.fetchedAt = updatedAt;
         }
         entry.overrideSource = validSource;
+        entry.ttmlOverrideSource = validTTMLSource;
     }
 
     NSArray<TLSongCacheEntry *> *sorted = [[entries allValues] sortedArrayUsingComparator:
@@ -680,6 +1146,20 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
     return TLSCValidOverride(record[@"source"]);
 }
 
++ (nullable NSString *)ttmlSourceOverrideForArtist:(nullable NSString *)artist
+                                             title:(nullable NSString *)title {
+    NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
+    if (songKey.length == 0) {
+        return nil;
+    }
+    NSDictionary<NSString *, NSDictionary *> *overrides = TLSCCachedOverrides();
+    NSDictionary *record = overrides[songKey];
+    if (![record isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    return TLSCValidTTMLOverride(record[@"ttmlSource"]);
+}
+
 + (void)invalidateOverrideMemoryCache {
     NSLock *lock = TLSCOverrideLock();
     [lock lock];
@@ -688,28 +1168,7 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
     [lock unlock];
 }
 
-+ (BOOL)setTranslationSourceOverride:(nullable NSString *)source
-                           forArtist:(nullable NSString *)artist
-                               title:(nullable NSString *)title
-                            duration:(double)duration {
-    NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
-    if (songKey.length == 0) {
-        return NO;
-    }
-    NSString *validSource = TLSCValidOverride(source);
-    NSMutableDictionary *overrides = [TLSCReadOverridesDictionary() mutableCopy] ?: [NSMutableDictionary dictionary];
-    if (validSource.length > 0) {
-        overrides[songKey] = @{
-            @"source": validSource,
-            @"title": title ?: @"",
-            @"artist": artist ?: @"",
-            @"duration": @(duration),
-            @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
-        };
-    } else {
-        [overrides removeObjectForKey:songKey];
-    }
-
+static BOOL TLSCWriteOverridesDictionary(NSDictionary *overrides) {
     NSString *path = TLSCOverridesPath();
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
@@ -724,9 +1183,89 @@ static NSUInteger TLSCRemoveFilesForTrack(NSString *artist,
     if (written) {
         [fm setAttributes:@{NSFilePosixPermissions: @0644} ofItemAtPath:path error:NULL];
     }
+    return written;
+}
 
++ (BOOL)setTranslationSourceOverride:(nullable NSString *)source
+                           forArtist:(nullable NSString *)artist
+                               title:(nullable NSString *)title
+                            duration:(double)duration {
+    NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
+    if (songKey.length == 0) {
+        return NO;
+    }
+    NSString *validSource = TLSCValidOverride(source);
+    NSMutableDictionary *overrides = [TLSCReadOverridesDictionary() mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSDictionary *existing = [overrides[songKey] isKindOfClass:[NSDictionary class]] ? overrides[songKey] : nil;
+    NSString *prevSource = TLSCValidOverride(existing[@"source"]);
+    NSString *existingTTML = TLSCValidTTMLOverride(existing[@"ttmlSource"]);
+
+    if (validSource.length > 0 || existingTTML.length > 0) {
+        NSMutableDictionary *record = [@{
+            @"title": title ?: @"",
+            @"artist": artist ?: @"",
+            @"duration": @(duration),
+            @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
+        } mutableCopy];
+        if (validSource.length > 0) {
+            record[@"source"] = validSource;
+        }
+        if (existingTTML.length > 0) {
+            record[@"ttmlSource"] = existingTTML;
+        }
+        overrides[songKey] = record;
+    } else {
+        [overrides removeObjectForKey:songKey];
+    }
+
+    BOOL written = TLSCWriteOverridesDictionary(overrides);
     [self invalidateOverrideMemoryCache];
-    TLSCRemoveFilesForTrack(artist ?: @"", title ?: @"", nil);
+    TLSCRemoveTranslationOnlyFilesForTrack(artist ?: @"", title ?: @"");
+    // Apple official translation lives inside TTML metadata; clear TTML cache
+    // only when switching to/from Apple official translation.
+    if ([validSource isEqualToString:@"apple"] || [prevSource isEqualToString:@"apple"]) {
+        TLSCRemoveTTMLOnlyFilesForTrack(artist ?: @"", title ?: @"");
+    }
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
+                                         NULL, NULL, YES);
+    return written;
+}
+
++ (BOOL)setTTMLSourceOverride:(nullable NSString *)source
+                    forArtist:(nullable NSString *)artist
+                        title:(nullable NSString *)title
+                     duration:(double)duration {
+    NSString *songKey = [self songIdentityKeyForArtist:artist title:title];
+    if (songKey.length == 0) {
+        return NO;
+    }
+    NSString *validTTML = TLSCValidTTMLOverride(source);
+    NSMutableDictionary *overrides = [TLSCReadOverridesDictionary() mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSDictionary *existing = [overrides[songKey] isKindOfClass:[NSDictionary class]] ? overrides[songKey] : nil;
+    NSString *existingSource = TLSCValidOverride(existing[@"source"]);
+
+    if (validTTML.length > 0 || existingSource.length > 0) {
+        NSMutableDictionary *record = [@{
+            @"title": title ?: @"",
+            @"artist": artist ?: @"",
+            @"duration": @(duration),
+            @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
+        } mutableCopy];
+        if (existingSource.length > 0) {
+            record[@"source"] = existingSource;
+        }
+        if (validTTML.length > 0) {
+            record[@"ttmlSource"] = validTTML;
+        }
+        overrides[songKey] = record;
+    } else {
+        [overrides removeObjectForKey:songKey];
+    }
+
+    BOOL written = TLSCWriteOverridesDictionary(overrides);
+    [self invalidateOverrideMemoryCache];
+    TLSCRemoveTTMLOnlyFilesForTrack(artist ?: @"", title ?: @"");
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
                                          NULL, NULL, YES);

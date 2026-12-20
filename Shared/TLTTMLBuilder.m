@@ -509,42 +509,19 @@ static NSArray<NSDictionary *> *TLBQQSearch(NSString *query, NSUInteger limit,
         NSInteger topCode = NSIntegerMin;
         NSInteger reqCode = NSIntegerMin;
         songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
-        TLBLog(@"qq desktop search query=«%@» top=%ld req=%ld count=%lu",
+        TLBLog(@"qq desktop search (auth) query=«%@» top=%ld req=%ld count=%lu",
                query ?: @"", (long)topCode, (long)reqCode, (unsigned long)songs.count);
-    } else {
-        NSDictionary *headers = @{
-            @"Referer": @"https://y.qq.com/",
-            @"Accept": @"application/json",
-        };
-        NSString *encoded = TLBURLEncode(query);
-        NSString *url = [NSString stringWithFormat:
-            @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=%lu&w=%@",
-            (unsigned long)limit, encoded];
+    }
+    if (![songs isKindOfClass:[NSArray class]]) {
         NSTimeInterval remaining = [deadline timeIntervalSinceNow];
         if (remaining <= 0.2) return @[];
-        id root = TLBJSON(TLBHTTPGet(url, headers, remaining));
-        id data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
-        if ([data isKindOfClass:[NSDictionary class]]) {
-            id song = ((NSDictionary *)data)[@"song"];
-            if ([song isKindOfClass:[NSDictionary class]]) {
-                songs = ((NSDictionary *)song)[@"list"];
-            }
-        }
-        if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
-            url = [NSString stringWithFormat:
-                @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=%lu&w=%@",
-                (unsigned long)limit, encoded];
-            remaining = [deadline timeIntervalSinceNow];
-            if (remaining <= 0.2) return @[];
-            root = TLBJSON(TLBHTTPGet(url, headers, remaining));
-            data = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
-            if ([data isKindOfClass:[NSDictionary class]]) {
-                id song = ((NSDictionary *)data)[@"song"];
-                if ([song isKindOfClass:[NSDictionary class]]) {
-                    songs = ((NSDictionary *)song)[@"list"];
-                }
-            }
-        }
+        NSMutableURLRequest *request = TLQQSessionDesktopSearchRequest(query, limit, nil, remaining);
+        id root = request ? TLBJSON(TLBHTTP(request, remaining)) : nil;
+        NSInteger topCode = NSIntegerMin;
+        NSInteger reqCode = NSIntegerMin;
+        songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
+        TLBLog(@"qq desktop search (anon) query=«%@» top=%ld req=%ld count=%lu",
+               query ?: @"", (long)topCode, (long)reqCode, (unsigned long)songs.count);
     }
     if (![songs isKindOfClass:[NSArray class]]) {
         return @[];
@@ -626,7 +603,7 @@ static NSString *TLBCompactLatinNormalize(NSString *value) {
 
 /// Handles TOGENASHI TOGEARI ↔ トゲナシトゲアリ and similar localized artist
 /// names. The builder only replaces lyrics when this returns YES.
-static BOOL TLBArtistsStrong(NSString *artist, NSString *candidateArtist) {
+static BOOL TLBArtistsPairStrong(NSString *artist, NSString *candidateArtist, BOOL allowSubstring) {
     NSString *wanted = TLBLatinNormalize(artist);
     NSString *found = TLBLatinNormalize(candidateArtist);
     NSString *compactWanted = TLBCompactLatinNormalize(artist);
@@ -635,11 +612,14 @@ static BOOL TLBArtistsStrong(NSString *artist, NSString *candidateArtist) {
         return NO;
     }
     if ([wanted isEqualToString:found] ||
-        [found containsString:wanted] ||
-        [wanted containsString:found] ||
-        [compactWanted isEqualToString:compactFound] ||
-        [compactFound containsString:compactWanted] ||
-        [compactWanted containsString:compactFound]) {
+        [compactWanted isEqualToString:compactFound]) {
+        return YES;
+    }
+    if (allowSubstring &&
+        ([found containsString:wanted] ||
+         [wanted containsString:found] ||
+         [compactFound containsString:compactWanted] ||
+         [compactWanted containsString:compactFound])) {
         return YES;
     }
     NSUInteger limit = MIN(compactWanted.length, compactFound.length);
@@ -649,6 +629,74 @@ static BOOL TLBArtistsStrong(NSString *artist, NSString *candidateArtist) {
         same++;
     }
     return (double)same / (double)MAX(compactWanted.length, compactFound.length) >= 0.58;
+}
+
+static BOOL TLBArtistsStrong(NSString *artist, NSString *candidateArtist) {
+    if (TLBArtistsPairStrong(artist, candidateArtist, YES)) {
+        return YES;
+    }
+    NSString *cleanArtist = [TLSongCacheManager stripArtistBrackets:artist];
+    NSString *cleanCandidate = [TLSongCacheManager stripArtistBrackets:candidateArtist];
+    if (cleanArtist.length > 0 && cleanCandidate.length > 0 &&
+        TLBArtistsPairStrong(cleanArtist, cleanCandidate, YES)) {
+        return YES;
+    }
+    NSArray<NSString *> *wantedParts = [TLSongCacheManager splitArtists:artist];
+    NSArray<NSString *> *candParts = [TLSongCacheManager splitArtists:candidateArtist];
+    if (wantedParts.count <= 1 && candParts.count <= 1) {
+        return NO;
+    }
+    for (NSString *wPart in wantedParts) {
+        NSString *wNorm = TLBCompactLatinNormalize(wPart);
+        if (wNorm.length < 2) {
+            continue;
+        }
+        for (NSString *cPart in candParts) {
+            NSString *cNorm = TLBCompactLatinNormalize(cPart);
+            if (cNorm.length < 2) {
+                continue;
+            }
+            BOOL allowSub = MIN(wNorm.length, cNorm.length) >= 3;
+            if (TLBArtistsPairStrong(wPart, cPart, allowSub)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static NSArray<NSString *> *TLBBuildSearchQueries(NSString *title, NSString *artist,
+                                                  NSString **outArtistOnlyQuery) {
+    NSMutableArray<NSString *> *queries = [NSMutableArray array];
+    NSString *primaryArtist = [TLSongCacheManager primarySearchArtist:artist];
+    NSArray<NSString *> *splitParts = [TLSongCacheManager splitArtists:artist];
+    NSString *firstSplitArtist = splitParts.firstObject ?: @"";
+    if (outArtistOnlyQuery) {
+        *outArtistOnlyQuery = primaryArtist;
+    }
+    if (title.length > 0) {
+        [queries addObject:primaryArtist.length > 0
+            ? [NSString stringWithFormat:@"%@ %@", title, primaryArtist] : title];
+        if (primaryArtist.length > 0) {
+            NSString *artistTitle = [NSString stringWithFormat:@"%@ %@", primaryArtist, title];
+            if (![queries containsObject:artistTitle]) {
+                [queries addObject:artistTitle];
+            }
+            if (firstSplitArtist.length > 0 && ![firstSplitArtist isEqualToString:primaryArtist]) {
+                NSString *splitQuery = [NSString stringWithFormat:@"%@ %@", title, firstSplitArtist];
+                if (![queries containsObject:splitQuery]) {
+                    [queries addObject:splitQuery];
+                }
+            }
+            if (![queries containsObject:title]) {
+                [queries addObject:title];
+            }
+            if (![queries containsObject:primaryArtist]) {
+                [queries addObject:primaryArtist];
+            }
+        }
+    }
+    return queries;
 }
 
 // Storefronts can expose the same artist in different scripts, for example
@@ -1305,31 +1353,16 @@ static NSArray<TLBLine *> *TLBNetEaseLines(NSString *artist, NSString *title,
                                            double duration, NSTimeInterval timeout,
                                            NSArray<NSDictionary *> *referenceEvidence,
                                            NSString **outKind) {
-    NSMutableArray<NSString *> *queries = [NSMutableArray array];
-    if (title.length > 0) {
-        [queries addObject:artist.length > 0
-            ? [NSString stringWithFormat:@"%@ %@", title, artist] : title];
-        if (artist.length > 0) {
-            NSString *artistTitle = [NSString stringWithFormat:@"%@ %@", artist, title];
-            if (![queries containsObject:artistTitle]) {
-                [queries addObject:artistTitle];
-            }
-            if (![queries containsObject:title]) {
-                [queries addObject:title];
-            }
-            if (![queries containsObject:artist]) {
-                [queries addObject:artist];
-            }
-        }
-    }
+    NSString *artistOnlyQuery = nil;
+    NSArray<NSString *> *queries = TLBBuildSearchQueries(title, artist, &artistOnlyQuery);
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
     for (NSString *query in queries) {
         NSTimeInterval remaining = [deadline timeIntervalSinceNow];
         if (remaining <= 0.2) {
             break;
         }
-        NSUInteger limit = (artist.length > 0 &&
-                            [query isEqualToString:artist]) ? 30 : 10;
+        NSUInteger limit = (artistOnlyQuery.length > 0 &&
+                            [query isEqualToString:artistOnlyQuery]) ? 30 : 10;
         NSArray<NSDictionary *> *candidates = TLBNetEaseSearch(query, limit, remaining);
         NSArray<NSDictionary *> *ranked =
             TLBRankCandidates(candidates, title, artist, duration);
@@ -1566,23 +1599,8 @@ static NSArray<TLBLine *> *TLBQQLines(NSString *artist, NSString *title,
                                       double duration, NSTimeInterval timeout,
                                       NSArray<NSDictionary *> *referenceEvidence,
                                       NSString **outKind) {
-    NSMutableArray<NSString *> *queries = [NSMutableArray array];
-    if (title.length > 0) {
-        [queries addObject:artist.length > 0
-            ? [NSString stringWithFormat:@"%@ %@", title, artist] : title];
-        if (artist.length > 0) {
-            NSString *artistTitle = [NSString stringWithFormat:@"%@ %@", artist, title];
-            if (![queries containsObject:artistTitle]) {
-                [queries addObject:artistTitle];
-            }
-            if (![queries containsObject:title]) {
-                [queries addObject:title];
-            }
-            if (![queries containsObject:artist]) {
-                [queries addObject:artist];
-            }
-        }
-    }
+    NSString *artistOnlyQuery = nil;
+    NSArray<NSString *> *queries = TLBBuildSearchQueries(title, artist, &artistOnlyQuery);
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
     for (NSString *query in queries) {
         NSTimeInterval remaining = [deadline timeIntervalSinceNow];
@@ -1590,8 +1608,8 @@ static NSArray<TLBLine *> *TLBQQLines(NSString *artist, NSString *title,
             TLBLog(@"qq search skipped reason=deadline remaining=%.2f", remaining);
             break;
         }
-        NSUInteger limit = (artist.length > 0 &&
-                            [query isEqualToString:artist]) ? 30 : 10;
+        NSUInteger limit = (artistOnlyQuery.length > 0 &&
+                            [query isEqualToString:artistOnlyQuery]) ? 30 : 10;
         NSArray<NSDictionary *> *candidates = TLBQQSearch(query, limit, remaining);
         NSArray<NSDictionary *> *ranked =
             TLBRankCandidates(candidates, title, artist, duration);
@@ -2277,9 +2295,15 @@ static NSString *TLBSHA1(NSString *value) {
 static NSString *TLBSourcePreference(void);
 
 static NSString *TLBEffectiveSourceForTrack(NSString *artist, NSString *title) {
-    NSString *overrideSource = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
-    if (overrideSource.length > 0 && [@[@"apple", @"netease", @"qq"] containsObject:overrideSource]) {
-        return overrideSource;
+    NSString *ttmlOverride = [TLSongCacheManager ttmlSourceOverrideForArtist:artist title:title];
+    if (ttmlOverride.length > 0 && [@[@"apple", @"netease", @"qq"] containsObject:ttmlOverride]) {
+        return ttmlOverride;
+    }
+    if (ttmlOverride.length == 0) {
+        NSString *transOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
+        if ([transOverride isEqualToString:@"apple"]) {
+            return @"apple";
+        }
     }
     return TLBSourcePreference();
 }
@@ -2423,12 +2447,19 @@ static NSDictionary *TLBReadCachedResult(NSString *key, NSString *ttml) {
 }
 
 static NSArray<NSString *> *TLBResolvedSourceOrder(NSString *artist, NSString *title) {
+    NSString *ttmlOverride = [TLSongCacheManager ttmlSourceOverrideForArtist:artist title:title];
+    if ([ttmlOverride isEqualToString:@"off"]) {
+        return @[];
+    }
+    if (ttmlOverride.length > 0 && [@[@"apple", @"netease", @"qq"] containsObject:ttmlOverride]) {
+        return @[ttmlOverride];
+    }
     NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:TLPreferencesPath()];
     NSArray *savedOrder = preferences[@"TTMLSourceOrder"];
     NSMutableArray<NSString *> *order = [NSMutableArray array];
-    NSString *trackOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
-    if (trackOverride.length > 0 && [@[@"apple", @"netease", @"qq"] containsObject:trackOverride]) {
-        [order addObject:trackOverride];
+    NSString *transOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
+    if ([transOverride isEqualToString:@"apple"]) {
+        [order addObject:@"apple"];
     }
     if ([savedOrder isKindOfClass:NSArray.class]) {
         for (id value in savedOrder) {
@@ -2857,6 +2888,15 @@ static NSDictionary *TLBPrepareReplacementLookup(NSString *ttml,
     if (ttml.length == 0 || title.length == 0) {
         return nil;
     }
+    NSString *ttmlOverride = [TLSongCacheManager ttmlSourceOverrideForArtist:artist title:title];
+    if ([ttmlOverride isEqualToString:@"off"]) {
+        if (logDetails) {
+            TLBLog(@"skip reason=per-song-ttml-off title=«%@» artist=«%@»", title, artist ?: @"");
+        }
+        return nil;
+    }
+    BOOL explicitTTMLOverride = ttmlOverride.length > 0 &&
+        [@[@"apple", @"netease", @"qq"] containsObject:ttmlOverride];
     TLBQuality quality = TLBQualityForTTML(ttml);
     if (!quality.parsed) {
         return nil;
@@ -2865,7 +2905,7 @@ static NSDictionary *TLBPrepareReplacementLookup(NSString *ttml,
     BOOL hasExistingTranslation = TLBHasNonEmptyTranslation(ttml);
     BOOL appleOfficialCandidate =
         applePreferred && (!hasExistingTranslation || quality.lowQuality);
-    if (!quality.lowQuality && !appleOfficialCandidate) {
+    if (!quality.lowQuality && !appleOfficialCandidate && !explicitTTMLOverride) {
         return nil;
     }
     if (duration <= 0 && quality.lastEnd > 0) {
@@ -2919,7 +2959,7 @@ static NSDictionary *TLBPrepareReplacementLookup(NSString *ttml,
         }
         return @{ @"noTTMLCached": @YES };
     }
-    BOOL needsWords = !cachedResult && quality.lowQuality;
+    BOOL needsWords = !cachedResult && (quality.lowQuality || explicitTTMLOverride);
     BOOL refreshOfficial = (appleOfficialCandidate || quality.lowQuality) &&
         ![cachedResult[@"officialTranslation"] boolValue] && (!cachedResult || applePreferred);
 

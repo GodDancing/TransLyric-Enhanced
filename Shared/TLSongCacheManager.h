@@ -16,10 +16,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) unsigned long long totalBytes;
 @property (nonatomic, assign) NSUInteger fileCount;
 @property (nonatomic, copy) NSString *cachedProvider;
+@property (nonatomic, copy) NSString *cachedTTMLProvider;
 @property (nonatomic, assign) BOOL hasTTMLCache;
 @property (nonatomic, assign) BOOL hasNoTTMLMarker;
+@property (nonatomic, assign) BOOL hasNoTranslationMarker;
 @property (nonatomic, assign) BOOL hasOfficialTranslation;
 @property (nonatomic, copy, nullable) NSString *overrideSource;
+@property (nonatomic, copy, nullable) NSString *ttmlOverrideSource;
 @property (nonatomic, copy) NSArray<NSString *> *filePaths;
 
 @end
@@ -27,6 +30,32 @@ NS_ASSUME_NONNULL_BEGIN
 /// Scans, filters, and clears per-song translation/TTML caches and persists
 /// per-song translation source overrides shared between Settings and Music.
 @interface TLSongCacheManager : NSObject
+
+/// Strips trailing/non-leading member or CV bracketed credit lists from an
+/// artist name (e.g. "桜高軽音部 [平沢唯...(CV:...)]" -> "桜高軽音部"),
+/// while preserving leading-bracket artist names such as "[Alexandros]" or
+/// "(G)I-DLE".
++ (NSString *)stripArtistBrackets:(nullable NSString *)artist;
+
+/// Splits a multi-artist credit string (after bracket stripping) into
+/// individual artist names using common separators (/, &, ,, 、, feat., ×).
++ (NSArray<NSString *> *)splitArtists:(nullable NSString *)artist;
+
+/// Returns the preferred concise artist token for search queries: strips
+/// bracketed credits and, when the remaining string lists many artists or is
+/// overly long, falls back to the primary (first) artist.
++ (NSString *)primarySearchArtist:(nullable NSString *)artist;
+
+/// Saves manually chosen translation lines (each item: @{@"t", @"o", @"tr"})
+/// for a song without touching or deleting any cached TTML files or
+/// noWordTimedTTML markers. Clears old translation / match / no-translation
+/// files for that song and posts TLTrackCacheUpdatedNotification.
++ (BOOL)saveManualTranslationLines:(NSArray<NSDictionary *> *)lines
+                         forArtist:(nullable NSString *)artist
+                             title:(nullable NSString *)title
+                          duration:(double)duration
+                          provider:(NSString *)provider
+                     candidateInfo:(nullable NSDictionary *)candidateInfo;
 
 + (nullable NSString *)songIdentityKeyForArtist:(nullable NSString *)artist
                                           title:(nullable NSString *)title;
@@ -44,6 +73,7 @@ NS_ASSUME_NONNULL_BEGIN
                                            publishedSnapshot:(nullable NSDictionary *)publishedSnapshot;
 
 + (NSString *)displayNameForSource:(nullable NSString *)source;
++ (NSString *)displayNameForTTMLSource:(nullable NSString *)source;
 
 + (NSArray<TLSongCacheEntry *> *)loadAllCachedSongs;
 
@@ -52,12 +82,20 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)translationSourceOverrideForArtist:(nullable NSString *)artist
                                                     title:(nullable NSString *)title;
 
++ (nullable NSString *)ttmlSourceOverrideForArtist:(nullable NSString *)artist
+                                             title:(nullable NSString *)title;
+
 + (void)invalidateOverrideMemoryCache;
 
 + (BOOL)setTranslationSourceOverride:(nullable NSString *)source
                            forArtist:(nullable NSString *)artist
                                title:(nullable NSString *)title
                             duration:(double)duration;
+
++ (BOOL)setTTMLSourceOverride:(nullable NSString *)source
+                    forArtist:(nullable NSString *)artist
+                        title:(nullable NSString *)title
+                     duration:(double)duration;
 
 + (NSUInteger)clearCacheForArtist:(nullable NSString *)artist
                             title:(nullable NSString *)title

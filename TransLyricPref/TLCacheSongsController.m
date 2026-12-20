@@ -1,7 +1,9 @@
 #import "TLCacheSongsController.h"
+#import "TLManualLyricSearchController.h"
 #import "../Shared/TLConstants.h"
 #import "../Shared/TLSongCacheManager.h"
 
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 
 typedef void (*TLCacheMediaRemoteGetNowPlayingInfo)(dispatch_queue_t queue, void (^block)(CFDictionaryRef info));
@@ -146,6 +148,275 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
     return @"已缓存";
 }
 
+static BOOL TLCacheEntryHasNoTranslation(TLSongCacheEntry *entry) {
+    return entry.fileCount > 0 &&
+           entry.translatedLineCount == 0 &&
+           !entry.hasOfficialTranslation;
+}
+
+static NSString *TLCacheAcquiredStatusWithProvider(NSString *provider) {
+    if (provider.length > 0) {
+        return [NSString stringWithFormat:@"「%@」已获取", TLCacheProviderLabel(provider)];
+    }
+    return @"已获取";
+}
+
+// MARK: - Marquee Label & Song Cell
+
+@interface TLMarqueeLabel : UIView
+
+@property (nonatomic, strong) UIFont *font;
+@property (nonatomic, strong) UIColor *textColor;
+@property (nonatomic, copy, nullable) NSString *text;
+@property (nonatomic, copy, nullable) NSAttributedString *attributedText;
+
+- (void)refreshAnimationIfNeeded;
+- (void)stopAnimation;
+
+@end
+
+@implementation TLMarqueeLabel {
+    UIView *_containerView;
+    UILabel *_primaryLabel;
+    UILabel *_secondaryLabel;
+    CAGradientLayer *_fadeMask;
+    CGFloat _lastMeasuredWidth;
+    CGFloat _lastContentWidth;
+    BOOL _isScrolling;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.clipsToBounds = YES;
+        self.userInteractionEnabled = NO;
+
+        _containerView = [[UIView alloc] initWithFrame:CGRectZero];
+        [self addSubview:_containerView];
+
+        _primaryLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _primaryLabel.numberOfLines = 1;
+        _primaryLabel.lineBreakMode = NSLineBreakByClipping;
+        [_containerView addSubview:_primaryLabel];
+
+        _secondaryLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _secondaryLabel.numberOfLines = 1;
+        _secondaryLabel.lineBreakMode = NSLineBreakByClipping;
+        _secondaryLabel.hidden = YES;
+        [_containerView addSubview:_secondaryLabel];
+    }
+    return self;
+}
+
+- (UIFont *)font {
+    return _primaryLabel.font;
+}
+
+- (void)setFont:(UIFont *)font {
+    _primaryLabel.font = font;
+    _secondaryLabel.font = font;
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsLayout];
+}
+
+- (UIColor *)textColor {
+    return _primaryLabel.textColor;
+}
+
+- (void)setTextColor:(UIColor *)textColor {
+    _primaryLabel.textColor = textColor;
+    _secondaryLabel.textColor = textColor;
+}
+
+- (NSString *)text {
+    return _primaryLabel.text;
+}
+
+- (void)setText:(NSString *)text {
+    if ((text == nil && _primaryLabel.text == nil) ||
+        ([text isEqualToString:_primaryLabel.text] && _primaryLabel.attributedText == nil)) {
+        return;
+    }
+    _primaryLabel.attributedText = nil;
+    _secondaryLabel.attributedText = nil;
+    _primaryLabel.text = text;
+    _secondaryLabel.text = text;
+    _lastContentWidth = -1.0;
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsLayout];
+}
+
+- (NSAttributedString *)attributedText {
+    return _primaryLabel.attributedText;
+}
+
+- (void)setAttributedText:(NSAttributedString *)attributedText {
+    if ((attributedText == nil && _primaryLabel.attributedText == nil) ||
+        [attributedText isEqualToAttributedString:_primaryLabel.attributedText]) {
+        return;
+    }
+    _primaryLabel.attributedText = attributedText;
+    _secondaryLabel.attributedText = attributedText;
+    _lastContentWidth = -1.0;
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsLayout];
+}
+
+- (CGSize)intrinsicContentSize {
+    CGFloat height = ceil(_primaryLabel.font ? _primaryLabel.font.lineHeight : 18.0);
+    return CGSizeMake(UIViewNoIntrinsicMetric, height);
+}
+
+- (void)stopAnimation {
+    [_containerView.layer removeAnimationForKey:@"tlMarquee"];
+    _containerView.transform = CGAffineTransformIdentity;
+    _isScrolling = NO;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) {
+        [self refreshAnimationIfNeeded];
+    } else {
+        [self stopAnimation];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat boundsWidth = CGRectGetWidth(self.bounds);
+    CGFloat boundsHeight = CGRectGetHeight(self.bounds);
+    if (boundsWidth <= 0.5 || boundsHeight <= 0.5) {
+        return;
+    }
+
+    CGSize textSize = [_primaryLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, boundsHeight)];
+    CGFloat contentWidth = ceil(textSize.width);
+    CGFloat labelHeight = ceil(MIN(boundsHeight, MAX(textSize.height, _primaryLabel.font.lineHeight)));
+    CGFloat y = floor((boundsHeight - labelHeight) * 0.5);
+    const CGFloat gap = 36.0;
+
+    BOOL needsScroll = (contentWidth > boundsWidth + 1.0);
+    BOOL geometryChanged = (fabs(boundsWidth - _lastMeasuredWidth) > 0.5 ||
+                            fabs(contentWidth - _lastContentWidth) > 0.5);
+    _lastMeasuredWidth = boundsWidth;
+    _lastContentWidth = contentWidth;
+
+    if (!needsScroll) {
+        [self stopAnimation];
+        _secondaryLabel.hidden = YES;
+        self.layer.mask = nil;
+        _containerView.frame = CGRectMake(0, 0, boundsWidth, boundsHeight);
+        _primaryLabel.frame = CGRectMake(0, y, boundsWidth, labelHeight);
+        return;
+    }
+
+    _secondaryLabel.hidden = NO;
+    CGFloat totalWidth = contentWidth * 2.0 + gap;
+    _containerView.frame = CGRectMake(0, 0, totalWidth, boundsHeight);
+    _primaryLabel.frame = CGRectMake(0, y, contentWidth, labelHeight);
+    _secondaryLabel.frame = CGRectMake(contentWidth + gap, y, contentWidth, labelHeight);
+
+    if (!_fadeMask) {
+        _fadeMask = [CAGradientLayer layer];
+        _fadeMask.startPoint = CGPointMake(0.0, 0.5);
+        _fadeMask.endPoint = CGPointMake(1.0, 0.5);
+        _fadeMask.colors = @[
+            (id)UIColor.clearColor.CGColor,
+            (id)UIColor.blackColor.CGColor,
+            (id)UIColor.blackColor.CGColor,
+            (id)UIColor.clearColor.CGColor,
+        ];
+    }
+    CGFloat fadeRatio = MIN(0.08, 10.0 / boundsWidth);
+    _fadeMask.frame = self.bounds;
+    _fadeMask.locations = @[@0.0, @(fadeRatio), @(1.0 - fadeRatio), @1.0];
+    self.layer.mask = _fadeMask;
+
+    if (geometryChanged || !_isScrolling || ![_containerView.layer animationForKey:@"tlMarquee"]) {
+        [self startMarqueeWithDistance:(contentWidth + gap)];
+    }
+}
+
+- (void)startMarqueeWithDistance:(CGFloat)distance {
+    if (!self.window || distance <= 1.0) {
+        return;
+    }
+    [_containerView.layer removeAnimationForKey:@"tlMarquee"];
+    CGFloat speed = 30.0; // points per second
+    CFTimeInterval pause = 1.4;
+    CFTimeInterval scroll = MAX(1.5, distance / speed);
+    CFTimeInterval total = pause + scroll;
+
+    CAKeyframeAnimation *anim = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+    anim.values = @[@0.0, @0.0, @(-distance)];
+    anim.keyTimes = @[@0.0, @(pause / total), @1.0];
+    anim.duration = total;
+    anim.repeatCount = HUGE_VALF;
+    anim.removedOnCompletion = NO;
+    CAMediaTimingFunction *linear = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    anim.timingFunctions = @[linear, linear];
+    [_containerView.layer addAnimation:anim forKey:@"tlMarquee"];
+    _isScrolling = YES;
+}
+
+- (void)refreshAnimationIfNeeded {
+    _lastContentWidth = -1.0;
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
+@end
+
+@interface TLCacheSongCell : UITableViewCell
+@property (nonatomic, strong) TLMarqueeLabel *titleMarquee;
+@property (nonatomic, strong) TLMarqueeLabel *detailMarquee;
+@end
+
+@implementation TLCacheSongCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+
+        TLMarqueeLabel *titleLabel = [[TLMarqueeLabel alloc] initWithFrame:CGRectZero];
+        titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        titleLabel.textColor = UIColor.labelColor;
+        self.titleMarquee = titleLabel;
+
+        TLMarqueeLabel *detailLabel = [[TLMarqueeLabel alloc] initWithFrame:CGRectZero];
+        detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        detailLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+        detailLabel.textColor = UIColor.secondaryLabelColor;
+        self.detailMarquee = detailLabel;
+
+        [self.contentView addSubview:titleLabel];
+        [self.contentView addSubview:detailLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:9],
+            [titleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [titleLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-8],
+
+            [detailLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2],
+            [detailLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
+            [detailLabel.trailingAnchor constraintEqualToAnchor:titleLabel.trailingAnchor],
+            [detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-9],
+        ]];
+    }
+    return self;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self.titleMarquee stopAnimation];
+    [self.detailMarquee stopAnimation];
+}
+
+@end
+
 // MARK: - Detail controller
 
 @interface TLCacheSongDetailController : UITableViewController
@@ -160,6 +431,8 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
 @implementation TLCacheSongDetailController {
     NSArray<NSString *> *_sourceValues;
     NSArray<NSString *> *_sourceTitles;
+    NSArray<NSString *> *_ttmlSourceValues;
+    NSArray<NSString *> *_ttmlSourceTitles;
 }
 
 - (instancetype)initWithEntry:(TLSongCacheEntry *)entry {
@@ -173,6 +446,14 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
             @"QQ 音乐",
             @"Apple Music 官方译文",
         ];
+        _ttmlSourceValues = @[@"", @"netease", @"qq", @"apple", @"off"];
+        _ttmlSourceTitles = @[
+            @"跟随全局设置",
+            @"网易云音乐",
+            @"QQ 音乐",
+            @"Apple Music 官方 TTML",
+            @"关闭（回退 Apple Music 默认）",
+        ];
     }
     return self;
 }
@@ -181,10 +462,52 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
     [super viewDidLoad];
     self.title = self.entry.title.length > 0 ? self.entry.title : @"歌曲缓存";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"搜索"
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(openManualSearch)];
+}
+
+- (void)openManualSearch {
+    TLManualLyricSearchController *searchVC = [[TLManualLyricSearchController alloc] initWithEntry:self.entry];
+    __weak typeof(self) weakSelf = self;
+    searchVC.onTranslationApplied = ^{
+        [weakSelf reloadCurrentEntryFromDisk];
+        if (weakSelf.onEntryChanged) {
+            weakSelf.onEntryChanged();
+        }
+    };
+    [self.navigationController pushViewController:searchVC animated:YES];
+}
+
+- (void)reloadCurrentEntryFromDisk {
+    NSString *targetKey = self.entry.songKey;
+    if (targetKey.length == 0) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<TLSongCacheEntry *> *songs = [TLSongCacheManager loadAllCachedSongs];
+        TLSongCacheEntry *updated = nil;
+        for (TLSongCacheEntry *item in songs) {
+            if ([item.songKey isEqualToString:targetKey]) {
+                updated = item;
+                break;
+            }
+        }
+        if (!updated) {
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.entry = updated;
+            [weakSelf.tableView reloadData];
+        });
+    });
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -192,10 +515,13 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
         return 2;
     }
     if (section == 1) {
-        return 5;
+        return 4;
     }
     if (section == 2) {
         return _sourceValues.count;
+    }
+    if (section == 3) {
+        return _ttmlSourceValues.count;
     }
     return 1;
 }
@@ -210,14 +536,20 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
     if (section == 2) {
         return @"单独设置翻译来源";
     }
+    if (section == 3) {
+        return @"单独设置 TTML 来源";
+    }
     return @"缓存管理";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 2) {
-        return @"为当前歌曲指定独立来源后，会自动清除该歌曲的旧缓存文件；下次播放时按新来源重新拉取。";
+        return @"为当前歌曲指定独立翻译来源后，会自动清除该歌曲的旧译文缓存；下次播放时按新来源重新拉取。";
     }
     if (section == 3) {
+        return @"为当前歌曲指定独立逐字 TTML 来源；选择「关闭」将跳过逐字重建并保留 Apple Music 默认歌词。切换时仅清除该歌曲的 TTML 缓存，不影响译文缓存。";
+    }
+    if (section == 4) {
         return @"清除当前歌曲缓存不会影响其他歌曲或插件设置；下次播放会重新获取歌词与译文。";
     }
     return nil;
@@ -246,26 +578,31 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
                     ? @"已获取" : @"未获取";
             } else if (indexPath.row == 1) {
                 cell.textLabel.text = @"译文";
-                cell.detailTextLabel.text = (self.entry.translatedLineCount > 0 || self.entry.hasOfficialTranslation)
-                    ? @"已获取" : @"未获取";
+                if (self.entry.translatedLineCount > 0 || self.entry.hasOfficialTranslation) {
+                    NSString *trProvider = self.entry.cachedProvider.length > 0
+                        ? self.entry.cachedProvider
+                        : (self.entry.hasOfficialTranslation ? @"apple" : @"");
+                    cell.detailTextLabel.text = TLCacheAcquiredStatusWithProvider(trProvider);
+                } else if (TLCacheEntryHasNoTranslation(self.entry)) {
+                    cell.detailTextLabel.text = @"无译文";
+                    cell.detailTextLabel.textColor = UIColor.systemRedColor;
+                } else {
+                    cell.detailTextLabel.text = @"未获取";
+                }
             } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"逐词";
                 if (self.entry.hasTTMLCache) {
-                    cell.detailTextLabel.text = @"已获取";
+                    cell.detailTextLabel.text = TLCacheAcquiredStatusWithProvider(self.entry.cachedTTMLProvider);
                 } else if (self.entry.hasNoTTMLMarker) {
                     cell.detailTextLabel.text = @"无逐字";
                     cell.detailTextLabel.textColor = UIColor.systemRedColor;
                 } else {
                     cell.detailTextLabel.text = @"未获取";
                 }
-            } else if (indexPath.row == 3) {
+            } else {
                 cell.textLabel.text = @"大小";
                 cell.detailTextLabel.text = self.entry.fileCount > 0
                     ? TLCacheFormatByteCount(self.entry.totalBytes) : @"无";
-            } else {
-                cell.textLabel.text = @"来源";
-                cell.detailTextLabel.text = self.entry.cachedProvider.length > 0
-                    ? TLCacheProviderLabel(self.entry.cachedProvider) : @"无";
             }
         }
         return cell;
@@ -277,6 +614,18 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
         NSString *value = _sourceValues[indexPath.row];
         NSString *active = self.entry.overrideSource ?: @"";
         cell.textLabel.text = _sourceTitles[indexPath.row];
+        cell.accessoryType = [value isEqualToString:active]
+            ? UITableViewCellAccessoryCheckmark
+            : UITableViewCellAccessoryNone;
+        return cell;
+    }
+
+    if (indexPath.section == 3) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ttmlSource"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ttmlSource"];
+        NSString *value = _ttmlSourceValues[indexPath.row];
+        NSString *active = self.entry.ttmlOverrideSource ?: @"";
+        cell.textLabel.text = _ttmlSourceTitles[indexPath.row];
         cell.accessoryType = [value isEqualToString:active]
             ? UITableViewCellAccessoryCheckmark
             : UITableViewCellAccessoryNone;
@@ -300,8 +649,10 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
     self.entry.translatedLineCount = 0;
     self.entry.hasTTMLCache = NO;
     self.entry.hasNoTTMLMarker = NO;
+    self.entry.hasNoTranslationMarker = NO;
     self.entry.hasOfficialTranslation = NO;
     self.entry.cachedProvider = @"";
+    self.entry.cachedTTMLProvider = @"";
     self.entry.filePaths = @[];
 }
 
@@ -327,7 +678,7 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
             return;
         }
         self.entry.overrideSource = target;
-        [self resetEntryCacheStats];
+        [self reloadCurrentEntryFromDisk];
         [tableView reloadData];
         if (self.onEntryChanged) {
             self.onEntryChanged();
@@ -335,7 +686,35 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
         return;
     }
 
-    if (indexPath.section == 3 && self.entry.fileCount > 0) {
+    if (indexPath.section == 3) {
+        NSString *selected = _ttmlSourceValues[indexPath.row];
+        NSString *target = selected.length > 0 ? selected : nil;
+        NSString *current = self.entry.ttmlOverrideSource.length > 0 ? self.entry.ttmlOverrideSource : nil;
+        if ((target == nil && current == nil) || [target isEqualToString:current]) {
+            return;
+        }
+        BOOL saved = [TLSongCacheManager setTTMLSourceOverride:target
+                                                     forArtist:self.entry.artist
+                                                         title:self.entry.title
+                                                      duration:self.entry.duration];
+        if (!saved) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"保存失败"
+                message:@"无法写入单曲 TTML 来源设置，请检查文件权限。"
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+        self.entry.ttmlOverrideSource = target;
+        [self reloadCurrentEntryFromDisk];
+        [tableView reloadData];
+        if (self.onEntryChanged) {
+            self.onEntryChanged();
+        }
+        return;
+    }
+
+    if (indexPath.section == 4 && self.entry.fileCount > 0) {
         [TLSongCacheManager clearCacheForArtist:self.entry.artist
                                           title:self.entry.title
                                       filePaths:self.entry.filePaths];
@@ -410,6 +789,9 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
     tableView.dataSource = self;
     tableView.delegate = self;
     tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    tableView.rowHeight = UITableViewAutomaticDimension;
+    tableView.estimatedRowHeight = 56;
+    [tableView registerClass:[TLCacheSongCell class] forCellReuseIdentifier:@"song"];
     self.tableView = tableView;
     [self.view addSubview:tableView];
 
@@ -438,6 +820,17 @@ static NSString *TLCacheProviderLabel(NSString *provider) {
     ]];
 
     [self reloadSongs];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        if ([cell isKindOfClass:[TLCacheSongCell class]]) {
+            TLCacheSongCell *songCell = (TLCacheSongCell *)cell;
+            [songCell.titleMarquee refreshAnimationIfNeeded];
+            [songCell.detailMarquee refreshAnimationIfNeeded];
+        }
+    }
 }
 
 - (void)done {
@@ -508,10 +901,14 @@ static void TLCacheAppendSegment(NSMutableAttributedString *output,
         for (TLSongCacheEntry *entry in self.allSongs) {
             NSString *overrideLabel = entry.overrideSource.length > 0
                 ? [TLSongCacheManager displayNameForSource:entry.overrideSource] : @"";
+            NSString *ttmlOverrideLabel = entry.ttmlOverrideSource.length > 0
+                ? [TLSongCacheManager displayNameForTTMLSource:entry.ttmlOverrideSource] : @"";
             NSString *providerLabel = entry.cachedProvider.length > 0
                 ? TLCacheProviderLabel(entry.cachedProvider) : @"";
             NSString *ttmlStatusLabel = (entry.hasNoTTMLMarker && !entry.hasTTMLCache)
                 ? @"无逐字" : @"";
+            NSString *translationStatusLabel = TLCacheEntryHasNoTranslation(entry)
+                ? @"无译文" : @"";
             NSString *nowPlayingLabel = (self.pinnedNowPlayingKey.length > 0 &&
                                          [entry.songKey isEqualToString:self.pinnedNowPlayingKey])
                 ? @"正在播放" : @"";
@@ -519,8 +916,10 @@ static void TLCacheAppendSegment(NSMutableAttributedString *output,
                 [entry.artist localizedCaseInsensitiveContainsString:query] ||
                 [entry.album localizedCaseInsensitiveContainsString:query] ||
                 [overrideLabel localizedCaseInsensitiveContainsString:query] ||
+                [ttmlOverrideLabel localizedCaseInsensitiveContainsString:query] ||
                 [providerLabel localizedCaseInsensitiveContainsString:query] ||
                 [ttmlStatusLabel localizedCaseInsensitiveContainsString:query] ||
+                [translationStatusLabel localizedCaseInsensitiveContainsString:query] ||
                 [nowPlayingLabel localizedCaseInsensitiveContainsString:query]) {
                 [matches addObject:entry];
             }
@@ -568,13 +967,12 @@ static void TLCacheAppendSegment(NSMutableAttributedString *output,
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"song"]
-        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"song"];
+    TLCacheSongCell *cell = [tableView dequeueReusableCellWithIdentifier:@"song" forIndexPath:indexPath];
     TLSongCacheEntry *entry = self.filteredSongs[indexPath.row];
-    cell.textLabel.text = entry.title.length > 0 ? entry.title : @"未知歌曲";
+    cell.titleMarquee.text = entry.title.length > 0 ? entry.title : @"未知歌曲";
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 
-    UIFont *baseFont = cell.detailTextLabel.font;
+    UIFont *baseFont = cell.detailMarquee.font;
     UIFont *accentFont = baseFont
         ? [UIFont systemFontOfSize:baseFont.pointSize weight:UIFontWeightMedium]
         : nil;
@@ -598,14 +996,34 @@ static void TLCacheAppendSegment(NSMutableAttributedString *output,
                              UIColor.secondaryLabelColor,
                              baseFont);
     }
+    if (entry.ttmlOverrideSource.length > 0) {
+        NSString *ttmlText = [NSString stringWithFormat:@"TTML：%@",
+                              [TLSongCacheManager displayNameForTTMLSource:entry.ttmlOverrideSource]];
+        UIColor *ttmlColor = [entry.ttmlOverrideSource isEqualToString:@"off"]
+            ? UIColor.systemOrangeColor : UIColor.systemIndigoColor;
+        TLCacheAppendSegment(details, ttmlText, ttmlColor, baseFont);
+    }
     if (entry.hasNoTTMLMarker && !entry.hasTTMLCache) {
         TLCacheAppendSegment(details, @"无逐字", UIColor.systemRedColor, accentFont);
+    }
+    if (TLCacheEntryHasNoTranslation(entry)) {
+        TLCacheAppendSegment(details, @"无译文", UIColor.systemRedColor, accentFont);
     }
     if (entry.fileCount == 0) {
         TLCacheAppendSegment(details, @"待下次播放获取", UIColor.secondaryLabelColor, baseFont);
     }
-    cell.detailTextLabel.attributedText = details;
+    cell.detailMarquee.attributedText = details;
     return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+  willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([cell isKindOfClass:[TLCacheSongCell class]]) {
+        TLCacheSongCell *songCell = (TLCacheSongCell *)cell;
+        [songCell.titleMarquee refreshAnimationIfNeeded];
+        [songCell.detailMarquee refreshAnimationIfNeeded];
+    }
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

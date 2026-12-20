@@ -8,10 +8,16 @@
 
 NSString * const TLKeyTTMLSource = @"TTMLSource";
 NSString * const TLKeyTranslationSource = @"TranslationSource";
+NSString * const TLKeyFastTranslationSearch = @"FastTranslationSearch";
 NSString * const TLTrackCacheUpdatedNotification = @"com.goddancing.translyric.cache.updated";
 static NSString *TestDirectory;
 NSString *TLPreferencesPath(void) { return [TestDirectory stringByAppendingPathComponent:@"prefs.plist"]; }
 NSString *TLTranslationCacheDirectory(void) { return TestDirectory; }
+BOOL TLPreferenceBool(NSString *key, BOOL fallback) {
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:TLPreferencesPath()];
+    id val = [prefs isKindOfClass:[NSDictionary class]] ? prefs[key] : nil;
+    return [val respondsToSelector:@selector(boolValue)] ? [val boolValue] : fallback;
+}
 BOOL TLLoggingEnabled(void) { return YES; }
 void TLMatchTrace(NSString *format, ...) {}
 void TLAppendPreloadLog(NSString *message) {}
@@ -392,10 +398,34 @@ static void TestPerSongCacheAndOverride(void) {
         if ([entry.title isEqualToString:@"Fixture Song"]) updatedFixture = entry;
         if ([entry.title isEqualToString:@"Other Song"]) otherEntry = entry;
     }
-    NSCAssert(updatedFixture && [updatedFixture.overrideSource isEqual:@"qq"] && updatedFixture.fileCount == 0,
-              @"overridden song retains entry with cleared stale cache files");
+    NSCAssert(updatedFixture && [updatedFixture.overrideSource isEqual:@"qq"] && updatedFixture.translatedLineCount == 0,
+              @"overridden song retains entry with cleared stale translation cache files");
     NSCAssert(otherEntry && otherEntry.fileCount >= 1,
               @"clearing/overriding one song leaves other cached songs intact");
+
+    // Verify independent per-song TTML override ("off" and "qq") does not disturb translation override.
+    NSCAssert([TLSongCacheManager setTTMLSourceOverride:@"off"
+                                              forArtist:@"Fixture Artist"
+                                                  title:@"Fixture Song"
+                                               duration:30],
+              @"per-song TTML override persisted");
+    NSCAssert([[TLSongCacheManager ttmlSourceOverrideForArtist:@"Fixture Artist" title:@"Fixture Song"] isEqualToString:@"off"],
+              @"TTML override returns off");
+    NSCAssert([[TLSongCacheManager translationSourceOverrideForArtist:@"Fixture Artist" title:@"Fixture Song"] isEqualToString:@"qq"],
+              @"setting TTML override must preserve translation override");
+    NSCAssert([TLTTMLBuilder replacementTTMLForTTML:LineTTML
+                                             artist:@"Fixture Artist"
+                                              title:@"Fixture Song"
+                                              album:@"Fixture Album"
+                                       appleMusicID:@"123456789"
+                                           duration:30] == nil,
+              @"TTML override off must skip replacement and keep Apple Music default TTML");
+
+    [TLSongCacheManager setTTMLSourceOverride:nil forArtist:@"Fixture Artist" title:@"Fixture Song" duration:30];
+    NSCAssert([TLSongCacheManager ttmlSourceOverrideForArtist:@"Fixture Artist" title:@"Fixture Song"] == nil,
+              @"clearing TTML override resets to follow global");
+    NSCAssert([[TLSongCacheManager translationSourceOverrideForArtist:@"Fixture Artist" title:@"Fixture Song"] isEqualToString:@"qq"],
+              @"clearing TTML override must keep translation override intact");
 
     [TLSongCacheManager clearCacheForArtist:@"Other Artist" title:@"Other Song" filePaths:otherEntry.filePaths];
     for (TLSongCacheEntry *entry in [TLSongCacheManager loadAllCachedSongs]) {
@@ -585,8 +615,8 @@ static void TestNoTTMLNegativeCacheAndSongManager(void) {
                                                     duration:30];
     double firstElapsed = -firstStart.timeIntervalSinceNow;
     NSCAssert(first == nil, @"song without word-timed TTML falls back to nil");
-    NSCAssert(firstElapsed <= 2.5,
-              @"sync wait must honor shortened 2.0s budget instead of blocking 8-9s (got %.2fs)",
+    NSCAssert(firstElapsed <= kTLBuilderSyncWaitLowQuality + 0.5,
+              @"sync wait must honor low-quality budget instead of blocking 8-9s (got %.2fs)",
               firstElapsed);
 
     TLSongCacheEntry *noTTMLEntry = nil;
@@ -842,6 +872,147 @@ static void TestAMLyricsCompatibility(void) {
     NSLog(@"PASS AMLyrics compatibility parsing and now-playing matching");
 }
 
+static void TestArtistBracketCleaningAndMultiArtist(void) {
+    // 1. Bracket stripping preserves leading-bracket names and cleans trailing CV/member lists.
+    NSCAssert([[TLSongCacheManager stripArtistBrackets:@"[Alexandros]"] isEqualToString:@"[Alexandros]"],
+              @"leading square brackets must be preserved");
+    NSCAssert([[TLSongCacheManager stripArtistBrackets:@"(G)I-DLE"] isEqualToString:@"(G)I-DLE"],
+              @"leading parens must be preserved");
+    NSCAssert([[TLSongCacheManager stripArtistBrackets:@"(K)NoW_NAME"] isEqualToString:@"(K)NoW_NAME"],
+              @"leading parens with suffix must be preserved");
+
+    NSString *konArtist = @"桜高軽音部 [平沢唯・秋山澪・田井中律・琴吹紬(CV:豊崎愛生、日笠陽子、佐藤聡美、寿美菜子)]";
+    NSCAssert([[TLSongCacheManager stripArtistBrackets:konArtist] isEqualToString:@"桜高軽音部"],
+              @"nested CV brackets must strip cleanly to core group name");
+    NSCAssert([[TLSongCacheManager primarySearchArtist:konArtist] isEqualToString:@"桜高軽音部"],
+              @"primarySearchArtist must strip nested CV brackets");
+
+    NSString *fiveMembers = @"高松燈(CV.羊宮妃那)、千早愛音(CV.立石凛)、要楽奈(CV.青木陽菜)、長崎そよ(CV.小日向美香)、椎名立希(CV.林鼓子)";
+    NSArray<NSString *> *parts = [TLSongCacheManager splitArtists:fiveMembers];
+    NSCAssert(parts.count == 5 && [parts[0] isEqualToString:@"高松燈"] && [parts[4] isEqualToString:@"椎名立希"],
+              @"multi-artist CV list must split cleanly into 5 member names");
+    NSCAssert([[TLSongCacheManager primarySearchArtist:fiveMembers] isEqualToString:@"高松燈"],
+              @"primarySearchArtist must take first artist for 5-member list");
+
+    NSArray<NSString *> *dotName = [TLSongCacheManager splitArtists:@"泰勒·斯威夫特"];
+    NSCAssert(dotName.count == 1 && [dotName[0] isEqualToString:@"泰勒·斯威夫特"],
+              @"middle dot must not split single foreign artist name");
+
+    // 2. Search plans & ranking in TLTranslator and TLTTMLBuilder.
+    NSArray<NSDictionary *> *plans = TLSearchPlans(@"Cagayake!GIRLS", konArtist);
+    NSCAssert(plans.count > 0 && [plans.firstObject[@"query"] isEqualToString:@"Cagayake!GIRLS 桜高軽音部"],
+              @"TLSearchPlans must use bracket-stripped artist first");
+    NSCAssert(TLArtistsStrong(konArtist, @"桜高軽音部"),
+              @"TLArtistsStrong must match bracketed CV artist against core group name");
+    NSCAssert(TLRankScore(@"Cagayake!GIRLS", konArtist, @"Cagayake!GIRLS", @"桜高軽音部") >= 95,
+              @"TLRankScore must score bracketed CV artist high against core group name");
+    NSCAssert(TLArtistsStrong(@"DJ OKAWARI & fox capture plan", @"DJ OKAWARI/fox capture plan"),
+              @"TLArtistsStrong must match multi-artist separators");
+    NSCAssert(TLArtistsStrong(@"高松燈(CV.羊宮妃那) & 千早愛音(CV.立石凛)", @"千早愛音"),
+              @"TLArtistsStrong must match split member against collaborator");
+    NSCAssert(!TLArtistsStrong(konArtist, @"Completely Different Band"),
+              @"TLArtistsStrong must still reject unrelated artist");
+
+    NSString *artistOnly = nil;
+    NSArray<NSString *> *builderQueries = TLBBuildSearchQueries(@"Cagayake!GIRLS", konArtist, &artistOnly);
+    NSCAssert([builderQueries.firstObject isEqualToString:@"Cagayake!GIRLS 桜高軽音部"] &&
+              [artistOnly isEqualToString:@"桜高軽音部"],
+              @"TLBBuildSearchQueries must use cleaned primary artist");
+    NSCAssert(TLBArtistsStrong(konArtist, @"桜高軽音部"),
+              @"TLBArtistsStrong must match bracketed CV artist against core group name");
+    NSCAssert(!TLBArtistsStrong(konArtist, @"Completely Different Band"),
+              @"TLBArtistsStrong must still reject unrelated artist");
+
+    NSLog(@"PASS artist bracket cleaning and multi-artist splitting");
+}
+
+static void TestNoTranslationScanAndManualSavePreservesTTML(void) {
+    NSString *artist = @"ManualTestArtist";
+    NSString *title = @"ManualTestSong";
+    double duration = 185.0;
+
+    // 1. Write a no-translation negative marker and verify loadAllCachedSongs surfaces it.
+    NSString *key = TLCacheKey(artist, title, duration);
+    TLWriteNegativeCacheMarker(key, artist, title, duration, @"netease");
+
+    // Also plant a word-timed TTML cache + meta file for the same song.
+    NSString *ttmlDir = [TestDirectory stringByAppendingPathComponent:@"ttml"];
+    [NSFileManager.defaultManager createDirectoryAtPath:ttmlDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *ttmlPath = [ttmlDir stringByAppendingPathComponent:@"manual-preserve-test.ttml"];
+    NSString *metaPath = [ttmlPath stringByAppendingString:@".meta.plist"];
+    NSString *ttmlSentinel = @"<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"0:01.000\" end=\"0:03.000\">hello</p></div></body></tt>";
+    [ttmlSentinel writeToFile:ttmlPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [@{
+        @"title": title,
+        @"artist": artist,
+        @"duration": @(duration),
+        @"provider": @"netease",
+        @"fetchedAt": @([[NSDate date] timeIntervalSince1970]),
+    } writeToFile:metaPath atomically:YES];
+
+    NSString *songKey = [TLSongCacheManager songIdentityKeyForArtist:artist title:title];
+    TLSongCacheEntry *before = nil;
+    for (TLSongCacheEntry *e in [TLSongCacheManager loadAllCachedSongs]) {
+        if ([e.songKey isEqualToString:songKey]) {
+            before = e;
+            break;
+        }
+    }
+    NSCAssert(before != nil, @"no-translation + TTML song must appear in loadAllCachedSongs");
+    NSCAssert(before.hasNoTranslationMarker && before.translatedLineCount == 0 && before.hasTTMLCache,
+              @"entry before manual save must reflect hasNoTranslationMarker and hasTTMLCache");
+
+    // 2. Save manual translation chosen from QQ Music.
+    NSArray<NSDictionary *> *manualLines = @[
+        @{@"t": @1.0, @"o": @"First original line", @"tr": @"第一行译文"},
+        @{@"t": @5.0, @"o": @"Second original line", @"tr": @"第二行译文"},
+    ];
+    BOOL saved = [TLSongCacheManager saveManualTranslationLines:manualLines
+                                                      forArtist:artist
+                                                          title:title
+                                                       duration:duration
+                                                       provider:@"qq"
+                                                  candidateInfo:@{@"id": @"qq-mid-1", @"title": title, @"artist": artist, @"score": @98}];
+    NSCAssert(saved, @"saveManualTranslationLines must succeed");
+
+    // 3. Verify TTML files and override plist were NOT touched.
+    NSCAssert([NSFileManager.defaultManager fileExistsAtPath:ttmlPath] &&
+              [NSFileManager.defaultManager fileExistsAtPath:metaPath],
+              @"manual translation save must never delete TTML cache files");
+    NSCAssert([[NSString stringWithContentsOfFile:ttmlPath encoding:NSUTF8StringEncoding error:NULL] isEqualToString:ttmlSentinel],
+              @"manual translation save must not alter TTML contents");
+    NSCAssert([TLSongCacheManager translationSourceOverrideForArtist:artist title:title] == nil,
+              @"manual translation save must not mutate song-overrides.plist");
+
+    // 4. Verify negative marker cleared and TLTranslator reads the manual translation immediately.
+    [TLTranslator clearMemoryCache];
+    NSCAssert(![TLTranslator hasNegativeCacheForArtist:artist title:title duration:duration],
+              @"no-translation negative marker must be cleared after manual save");
+    NSCAssert([TLTranslator hasCachedTranslationForArtist:artist title:title duration:duration],
+              @"TLTranslator must immediately see manually saved translation");
+    NSArray *aligned = [TLTranslator translationsForLineTimes:@[@1.0, @5.0]
+                                                       artist:artist
+                                                        title:title
+                                                     duration:duration];
+    NSCAssert(aligned.count == 2 && [aligned[0] isEqualToString:@"第一行译文"] && [aligned[1] isEqualToString:@"第二行译文"],
+              @"aligned translations must match manually saved lines");
+
+    // 5. Verify loadAllCachedSongs reflects updated translation while preserving TTML cache.
+    TLSongCacheEntry *after = nil;
+    for (TLSongCacheEntry *e in [TLSongCacheManager loadAllCachedSongs]) {
+        if ([e.songKey isEqualToString:songKey]) {
+            after = e;
+            break;
+        }
+    }
+    NSCAssert(after != nil && after.translatedLineCount == 2 && !after.hasNoTranslationMarker &&
+              after.hasTTMLCache && [after.cachedProvider isEqualToString:@"qq"] &&
+              [after.cachedTTMLProvider isEqualToString:@"netease"],
+              @"entry after manual save must show qq translation provider and preserved netease TTML provider");
+
+    NSLog(@"PASS no-translation scan and TTML-preserving manual translation save");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         TestDirectory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -853,7 +1024,7 @@ int main(int argc, const char **argv) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             @autoreleasepool {
-                TestRace(); TestBuilder(); TestTranslationEvidence(); TestDiagnostics(); TestPrefetchIsolation(); TestPerSongCacheAndOverride(); TestXMLEscapingAndCacheHealing(); TestPlaylistRegressions(); TestNoTTMLNegativeCacheAndSongManager(); TestMatchOnlyReceiptsDoNotCreateGhostEntries(); TestScriptCompatibility(); TestAMLyricsCompatibility();
+                TestRace(); TestBuilder(); TestTranslationEvidence(); TestDiagnostics(); TestPrefetchIsolation(); TestPerSongCacheAndOverride(); TestXMLEscapingAndCacheHealing(); TestPlaylistRegressions(); TestNoTTMLNegativeCacheAndSongManager(); TestMatchOnlyReceiptsDoNotCreateGhostEntries(); TestScriptCompatibility(); TestAMLyricsCompatibility(); TestArtistBracketCleaningAndMultiArtist(); TestNoTranslationScanAndManualSavePreservesTTML();
                 if (argc == 3) TestCapturedSong(@(argv[1]),@(argv[2]));
             }
             dispatch_semaphore_signal(done);

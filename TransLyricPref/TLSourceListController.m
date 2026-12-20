@@ -78,6 +78,9 @@
         orderKey: [self.activeValues copy],
         self.sourceKey: primary,
     }];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         (__bridge CFStringRef)TLTrackCacheUpdatedNotification,
+                                         NULL, NULL, YES);
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }

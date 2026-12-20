@@ -20,9 +20,10 @@ BOOL TLQQSessionSaveCredentials(BOOL useLoggedInAPI,
                                 NSError * _Nullable * _Nullable error);
 
 /// Builds a POST request for u.y.qq.com DoSearchForQQMusicDesktop.
+/// When `cookieHeader` is nil or empty, sends an anonymous request.
 NSMutableURLRequest * _Nullable TLQQSessionDesktopSearchRequest(NSString *query,
                                                                 NSUInteger limit,
-                                                                NSString *cookieHeader,
+                                                                NSString * _Nullable cookieHeader,
                                                                 NSTimeInterval timeout);
 
 /// Extracts song dictionaries from a DoSearchForQQMusicDesktop JSON response.

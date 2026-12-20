@@ -11,7 +11,7 @@
 ![platform](https://img.shields.io/badge/platform-iOS%2016.5-2f6f9f)
 ![arch](https://img.shields.io/badge/arch-arm64%20%7C%20arm64e-2f6f9f)
 ![jailbreak](https://img.shields.io/badge/jailbreak-roothide%20%7C%20rootless-4f7f5f)
-![version](https://img.shields.io/badge/version-1.0.4-7a5c9e)
+![version](https://img.shields.io/badge/version-1.0.5-7a5c9e)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2f6f9f)
 
 TransLyric Enhanced 是面向 Apple Music 的越狱歌词增强插件，由 **GodDancing** 维护。项目基于
@@ -27,6 +27,14 @@ Tcrrry-Lyrics-Plugin、Desktop Lyrics 上游链。歌曲匹配评分的基础公
 插件优先使用 Apple Music 官方 TTML 中的中文译文，并在没有官方译文时直接请求网易云音乐和
 QQ 音乐补充中文译文；歌词质量较低时会并发查找可用的逐字时间轴。它不依赖上游的
 `TransLyric_Server`。
+
+## 1.0.5 更新摘要
+
+- **新增单曲手动搜词与译文替换**：在「管理缓存歌曲」单曲详情页右上角新增「搜索」入口，顶部固定对照当前 Apple Music 曲目（实时拉取封面与元数据，零磁盘缓存），支持按网易云 / QQ 音乐检索、查看匹配率、按需预览并直接替换译文（不影响已有逐字 TTML 与来源覆盖）。
+- **新增「单独设置 TTML 来源」**：单曲详情页支持独立指定逐字 TTML 来源（跟随全局 / 网易云 / QQ / Apple 官方 / 关闭并回退 Apple Music 默认），与译文来源解耦。
+- **QQ 音乐全面迁移至 `u.y.qq.com` 新接口 & 优先级修复**：废弃已失效的旧 `c.y.qq.com` 搜索与翻译接口，已配置 Cookie 时优先走登录态、未登录自动匿名请求并单次取回原文与译文；同步修复专辑查找忽略翻译源优先级及调整排序后未及时清内存缓存的问题。
+- **缓存管理与设置页体验优化**：缓存列表新增红色「无译文」标签与超长标题/详情平滑滚动显示；详情页将来源分别归属展示到「译文」与「逐词」行；设置主页将「翻译缓存」上移至「基本设置」与「歌词质量」之间，并将后台预加载合并进「基本设置」。
+- **长歌手名匹配优化**：智能去除歌手名括号附注（保留开头括号艺名）并拆分多歌手协作串，提升含声优/组合名单曲目的网易云与 QQ 音乐搜索命中率。
 
 ## 1.0.4 更新摘要
 
@@ -85,7 +93,7 @@ QQ 音乐补充中文译文；歌词质量较低时会并发查找可用的逐�
 | 架构 | `arm64`、`arm64e` |
 | 越狱方案 | `roothide`（默认），支持按需构建 `rootless` |
 | 注入目标 | Apple Music (`com.apple.Music`) |
-| 当前版本 | `1.0.4` |
+| 当前版本 | `1.0.5` |
 | 维护者 | GodDancing |
 
 设置入口位于“设置 → TransLyric Enhanced”。
@@ -134,7 +142,7 @@ make \
   FINALPACKAGE=1 clean package
 ```
 
-产物位于 `packages/` 目录（如 `com.goddancing.translyric_1.0.4_iphoneos-arm64e.deb` 与 `com.goddancing.translyric_1.0.4_iphoneos-arm64.deb`）。
+产物位于 `packages/` 目录（如 `com.goddancing.translyric_1.0.5_iphoneos-arm64e.deb` 与 `com.goddancing.translyric_1.0.5_iphoneos-arm64.deb`）。
 
 ## 安装
 

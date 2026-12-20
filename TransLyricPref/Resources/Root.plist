@@ -41,6 +41,18 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.goddancing.translyricpref</string>
+			<key>key</key>
+			<string>PrefetchNextTrackLyrics</string>
+			<key>label</key>
+			<string>后台预加载下一首歌词与翻译</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
 			<false/>
 			<key>defaults</key>
 			<string>com.goddancing.translyricpref</string>
@@ -74,6 +86,40 @@
 				<string>逐行亮起（默认）</string>
 				<string>逐字亮起</string>
 			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>翻译缓存</string>
+			<key>footerText</key>
+			<string>点击「管理缓存歌曲」可搜索已缓存曲目、为单首歌曲单独指定翻译或 TTML 来源、手动搜索译文或清除该歌曲缓存。roothide 下的实际路径为 .jbroot-*/var/mobile/Library/Caches/com.goddancing.translyric/translations。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>id</key>
+			<string>translationCacheCell</string>
+			<key>label</key>
+			<string>管理缓存歌曲</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>复制缓存路径</string>
+			<key>action</key>
+			<string>copyTranslationCachePath:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>清除全部翻译缓存</string>
+			<key>action</key>
+			<string>clearTranslationCache:</string>
+			<key>isDestructive</key>
+			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -189,60 +235,6 @@
 			<string>FastTranslationSearch</string>
 			<key>label</key>
 			<string>快速搜寻</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>预加载</string>
-			<key>footerText</key>
-			<string>播放时在后台静默预取当前曲目与队列下一首的原生 TTML、译文及逐字歌词缓存。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goddancing.translyricpref</string>
-			<key>key</key>
-			<string>PrefetchNextTrackLyrics</string>
-			<key>label</key>
-			<string>后台预加载下一首歌词与翻译</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>翻译缓存</string>
-			<key>footerText</key>
-			<string>点击「管理缓存歌曲」可搜索已缓存曲目、为单首歌曲单独指定翻译来源或清除该歌曲缓存。roothide 下的实际路径为 .jbroot-*/var/mobile/Library/Caches/com.goddancing.translyric/translations。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>id</key>
-			<string>translationCacheCell</string>
-			<key>label</key>
-			<string>管理缓存歌曲</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>复制缓存路径</string>
-			<key>action</key>
-			<string>copyTranslationCachePath:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>清除全部翻译缓存</string>
-			<key>action</key>
-			<string>clearTranslationCache:</string>
-			<key>isDestructive</key>
-			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>

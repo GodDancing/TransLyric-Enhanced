@@ -11,7 +11,7 @@ iOS tweak，基础来自 `j1ans/TransLyric`，歌词匹配和 TTML 重建参考 
 | --- | --- |
 | 项目名 | TransLyric Enhanced |
 | 维护者 | GodDancing |
-| 版本 | `1.0.4` |
+| 版本 | `1.0.5` |
 | Debian 包 ID | `com.goddancing.translyric` |
 | 设置面板 ID | `com.goddancing.translyricpref` |
 | Tweak | `TransLyricEnhanced.dylib` |

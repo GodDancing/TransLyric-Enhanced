@@ -64,7 +64,7 @@
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"开启后使用 u.y.qq.com 已登录接口（DoSearchForQQMusicDesktop）搜索歌曲；关闭时使用原有的免登录搜索接口（c.y.qq.com）。";
+        return @"QQ 音乐现统一使用 u.y.qq.com 接口（DoSearchForQQMusicDesktop）。关闭开关或 Token 过期时自动匿名访问；开启并填写有效 Token 后附带登录 Cookie。";
     }
     if (section == 1) {
         return @"来自 y.qq.com 登录后的 Cookie 字段 uin，与 qm_keyst 缺一不可（支持直接粘贴 uin=xxx）。";
@@ -72,7 +72,7 @@
     if (section == 2) {
         return @"来自 y.qq.com 登录后的 Cookie 字段 qm_keyst（有效期约 60 天）。凭据只保存在本机，不写入诊断日志；过期后需重新填写。";
     }
-    return @"同时检测免登录接口（c.y.qq.com）与当前填写的已登录 Token（u.y.qq.com）是否有效。";
+    return @"同时检测 u.y.qq.com 匿名接口与当前填写的已登录 Token 是否有效。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -143,15 +143,10 @@
     __block NSString *guestResult = @"未知";
     __block NSString *loginResult = @"未知";
 
-    // 1. Test guest (unauthenticated) c.y.qq.com endpoint
+    // 1. Test anonymous u.y.qq.com DoSearchForQQMusicDesktop endpoint
     dispatch_group_enter(group);
     {
-        NSURL *guestURL = [NSURL URLWithString:
-            @"https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?format=json&p=1&n=5&w=Nameless%20Name"];
-        NSMutableURLRequest *guestReq = [NSMutableURLRequest requestWithURL:guestURL];
-        guestReq.timeoutInterval = 6.0;
-        [guestReq setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
-        [guestReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        NSMutableURLRequest *guestReq = TLQQSessionDesktopSearchRequest(@"Nameless Name", 5, nil, 6.0);
         NSDate *start = [NSDate date];
         [[session dataTaskWithRequest:guestReq
                     completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -170,12 +165,15 @@
                     guestResult = [NSString stringWithFormat:@"失效（HTTP %ld，%.0f ms）", (long)status, ms];
                 } else {
                     id root = data.length > 0 ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-                    id dataDict = [root isKindOfClass:[NSDictionary class]] ? root[@"data"] : nil;
-                    id songDict = [dataDict isKindOfClass:[NSDictionary class]] ? dataDict[@"song"] : nil;
-                    NSArray *list = [songDict isKindOfClass:[NSDictionary class]] ? songDict[@"list"] : nil;
-                    if ([list isKindOfClass:[NSArray class]] && list.count > 0) {
+                    NSInteger topCode = NSIntegerMin;
+                    NSInteger reqCode = NSIntegerMin;
+                    NSArray *songs = TLQQSessionDesktopSearchSongsFromJSON(root, &topCode, &reqCode);
+                    if (songs.count > 0) {
                         guestResult = [NSString stringWithFormat:@"有效（返回 %lu 条，%.0f ms）",
-                                       (unsigned long)list.count, ms];
+                                       (unsigned long)songs.count, ms];
+                    } else if (topCode != 0 || reqCode != 0) {
+                        guestResult = [NSString stringWithFormat:@"失效（code=%ld, req.code=%ld，%.0f ms）",
+                                       (long)topCode, (long)reqCode, ms];
                     } else {
                         guestResult = [NSString stringWithFormat:@"失效（返回 0 条，%.0f ms）", ms];
                     }
@@ -236,7 +234,7 @@
         [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
                           withRowAnimation:UITableViewRowAnimationNone];
         NSString *message = [NSString stringWithFormat:
-            @"免登录接口（c.y.qq.com）：\n%@\n\n已登录接口（u.y.qq.com）：\n%@",
+            @"匿名接口（u.y.qq.com）：\n%@\n\n已登录接口（u.y.qq.com）：\n%@",
             guestResult, loginResult];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"QQ Music 接口测试结果"
                                                                        message:message

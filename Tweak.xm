@@ -1758,13 +1758,19 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
             preferredTTMLSource = @"netease";
         }
         NSString *songSourceOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
+        NSString *songTTMLOverride = [TLSongCacheManager ttmlSourceOverrideForArtist:artist title:title];
+        BOOL ttmlOverrideOff = [songTTMLOverride isEqualToString:@"off"];
+        BOOL explicitTTMLSource = songTTMLOverride.length > 0 && !ttmlOverrideOff;
         BOOL shouldResolveAppleTranslation =
             [songSourceOverride isEqualToString:@"apple"] ||
-            (songSourceOverride.length == 0 && [preferredTTMLSource isEqualToString:@"apple"]);
+            (!ttmlOverrideOff && songSourceOverride.length == 0 &&
+             ([songTTMLOverride isEqualToString:@"apple"] ||
+              (songTTMLOverride.length == 0 && [preferredTTMLSource isEqualToString:@"apple"])));
         BOOL preBuilderCached = [[TLTTMLBuilder currentReplacementInfo][@"cached"] boolValue];
-        TLDiag(@"firstplay.replace.gate n=%lu enabled=%d source=%@ override=%@ lowQuality=%d appleID=%d preBuilderCached=%d",
+        TLDiag(@"firstplay.replace.gate n=%lu enabled=%d source=%@ override=%@ ttmlOverride=%@ lowQuality=%d appleID=%d preBuilderCached=%d",
                call, settings.replaceLowQualityLyrics, preferredTTMLSource,
-               songSourceOverride ?: @"-", lowQualityTTML, hasAppleMusicID, preBuilderCached);
+               songSourceOverride ?: @"-", songTTMLOverride ?: @"-",
+               lowQualityTTML, hasAppleMusicID, preBuilderCached);
         if (shouldResolveAppleTranslation) {
             TLDiag(@"firstplay.official-credentials source=settings bearer=%d media=%d identity=%@",
                    TLAppleLyricsAuthorizationToken().length > 0,
@@ -1773,8 +1779,9 @@ static NSString *TLCheckedDeliveryTTML(NSString *candidate,
         }
         NSString *originalAppleTTML = ttml;
         BOOL officialAppleTTMLApplied = NO;
-        if (settings.replaceLowQualityLyrics &&
-            (lowQualityTTML || shouldResolveAppleTranslation)) {
+        if (!ttmlOverrideOff &&
+            settings.replaceLowQualityLyrics &&
+            (lowQualityTTML || shouldResolveAppleTranslation || explicitTTMLSource)) {
             NSUInteger originalBytes = ttml.length;
             NSTimeInterval replaceStart = CACurrentMediaTime();
             NSString *replacement =
@@ -5133,11 +5140,16 @@ static void TLHandlePrefetchedTTML(NSString *ttml,
                 ? sourceOrder.firstObject
                 : sourcePreferences[TLKeyTTMLSource];
         NSString *songSourceOverride = [TLSongCacheManager translationSourceOverrideForArtist:artist title:title];
+        NSString *songTTMLOverride = [TLSongCacheManager ttmlSourceOverrideForArtist:artist title:title];
+        BOOL ttmlOverrideOff = [songTTMLOverride isEqualToString:@"off"];
+        BOOL explicitTTMLSource = songTTMLOverride.length > 0 && !ttmlOverrideOff;
         BOOL preferApple = [songSourceOverride isEqualToString:@"apple"] ||
-            (songSourceOverride.length == 0 &&
-             [preferredTTMLSource isKindOfClass:NSString.class] &&
-             [preferredTTMLSource isEqualToString:@"apple"]);
-        if ([TLTTMLBuilder isLowQualityTTML:ttml] || preferApple) {
+            (!ttmlOverrideOff && songSourceOverride.length == 0 &&
+             ([songTTMLOverride isEqualToString:@"apple"] ||
+              (songTTMLOverride.length == 0 &&
+               [preferredTTMLSource isKindOfClass:NSString.class] &&
+               [preferredTTMLSource isEqualToString:@"apple"])));
+        if (!ttmlOverrideOff && ([TLTTMLBuilder isLowQualityTTML:ttml] || preferApple || explicitTTMLSource)) {
             [TLTTMLBuilder prefetchReplacementForTTML:ttml
                                                artist:artist
                                                 title:title
